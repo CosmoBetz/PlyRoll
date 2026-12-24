@@ -14,16 +14,18 @@ use plyroll_core::model::{Material, Variant};
 use plyroll_core::project::{ImportReport, ImportSettings, JobSettings, NestResult, Project, RefPick, SourceFile};
 use plyroll_core::report::{JobNest, OutputOptions, ReportMeta, RunInfo, now_utc, today_utc, write_job};
 use plyroll_core::rolls::{Roll, RollInfo, Usage, load_rolls, result_key, save_rolls};
-use plyroll_core::view::{LayoutShapes, PlacementView, PlyView, ResultView, layout_shapes, placement_views, project_view, result_view};
+use plyroll_core::step::{Model, ModelView, Refusal};
+use plyroll_core::view::{FlatView, LayoutShapes, ModelPly, PlacementView, PlyView, ResultView, flat_view, layout_shapes, model_plies, placement_views, project_view, result_view};
 use plyroll_core::kits::LayoutSection;
 use plyroll_core::layup::{BookNest, LayupState, Step};
 use plyroll_core::materials::Slot;
 use plyroll_nest::{NestOptions, Progress, nest_after_locked, nest_job};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 const UNDO_LIMIT: usize = 200;
@@ -129,6 +131,24 @@ impl AppState {
             r.cancel.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// 3D models in memory, by file; read again when the file has changed.
+#[derive(Default)]
+struct Models(HashMap<PathBuf, (Option<SystemTime>, Arc<Model>)>);
+
+fn model(models: &SharedModels, path: &str) -> CmdResult<Arc<Model>> {
+    let path = plyroll_core::project::canon(Path::new(path));
+    let time = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if let Some((t, m)) = models.lock().unwrap().0.get(&path)
+        && *t == time
+    {
+        return Ok(m.clone());
+    }
+    // Read without the lock: a large file takes a while.
+    let m = Arc::new(Model::load(&path).map_err(err)?);
+    models.lock().unwrap().0.insert(path, (time, m.clone()));
+    Ok(m)
 }
 
 fn same(a: &Project, b: &Project) -> bool {
@@ -265,6 +285,16 @@ struct AppView {
     too_wide: usize,
     /// Layup order of every kit, checked against the quantities.
     layups: Vec<LayupState>,
+    /// STEP files the plies come from.
+    models: Vec<String>,
+}
+
+/// Picked faces laid flat, or why they cannot be.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Pattern {
+    Flat(FlatView),
+    Refused(Refusal),
 }
 
 #[derive(Serialize)]
@@ -276,6 +306,7 @@ struct ImportResult {
 type Shared<'a> = State<'a, Mutex<AppState>>;
 type SharedLib<'a> = State<'a, Mutex<Library>>;
 type SharedInv<'a> = State<'a, Mutex<Inventory>>;
+type SharedModels<'a> = State<'a, Mutex<Models>>;
 type CmdResult<T> = Result<T, String>;
 
 fn err(e: anyhow::Error) -> String {
@@ -353,6 +384,12 @@ fn view(st: &AppState, window: &WebviewWindow) -> AppView {
         nests: nest_views(st),
         running: st.run.as_ref().map(|r| r.id),
         layups: st.project.layup_states(),
+        models: {
+            let mut files: Vec<String> = st.project.plies.iter().filter(|p| p.step.is_some()).map(|p| p.shape.source_file.display().to_string()).collect();
+            files.sort();
+            files.dedup();
+            files
+        },
     }
 }
 
@@ -421,7 +458,7 @@ fn import_dxf(paths: Vec<String>, state: Shared, window: WebviewWindow) -> CmdRe
     Ok(ImportResult { view: view(&st, &window), report })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reload_sources(state: Shared, window: WebviewWindow) -> CmdResult<ImportResult> {
     let mut st = state.lock().unwrap();
     let report = st.change(|p| p.reload()).map_err(err)?;
@@ -429,18 +466,56 @@ fn reload_sources(state: Shared, window: WebviewWindow) -> CmdResult<ImportResul
 }
 
 /// Changes units and tolerances and re-reads the DXFs with them (one undo step).
-#[tauri::command]
+#[tauri::command(async)]
 fn set_import(settings: ImportSettings, state: Shared, window: WebviewWindow) -> CmdResult<ImportResult> {
     let mut st = state.lock().unwrap();
     let report = st.change(|p| p.set_import(settings)).map_err(err)?;
     Ok(ImportResult { view: view(&st, &window), report })
 }
 
-/// The project's DXFs with the units each declares (reads the files).
-#[tauri::command]
+/// The project's DXF and STEP files with the units each declares (reads the files).
+#[tauri::command(async)]
 fn import_sources(state: Shared) -> Vec<SourceFile> {
     let project = state.lock().unwrap().project.clone();
     project.sources()
+}
+
+/// Reads a STEP file for the 3D view. Nothing is added to the project.
+#[tauri::command(async)]
+fn open_model(path: String, models: SharedModels) -> CmdResult<ModelView> {
+    Ok(model(&models, &path)?.view())
+}
+
+/// Lays picked faces flat to look at. `inside`: seen from the inner side of the first one.
+#[tauri::command(async)]
+fn flatten_faces(path: String, faces: Vec<usize>, inside: bool, state: Shared, models: SharedModels) -> CmdResult<Pattern> {
+    let m = model(&models, &path)?;
+    let tol = state.lock().unwrap().project.import.curve_tol;
+    Ok(match m.flatten(&faces, inside, tol) {
+        Ok(f) => Pattern::Flat(flat_view(&m, &faces, &f)),
+        Err(r) => Pattern::Refused(r),
+    })
+}
+
+/// Adds picked faces as a ply, or with `id` gives an existing ply their outline.
+#[tauri::command(async)]
+fn add_step_ply(path: String, faces: Vec<usize>, inside: bool, name: String, id: Option<u64>, state: Shared, models: SharedModels, window: WebviewWindow) -> CmdResult<AppView> {
+    let m = model(&models, &path)?;
+    edit(&state, &window, |p| {
+        let f = m.flatten(&faces, inside, p.import.curve_tol)?;
+        match id {
+            Some(id) => p.repick_step_ply(id, &m, &f),
+            None => p.add_step_ply(&m, &f, &name).map(|_| ()),
+        }
+    })
+}
+
+/// Where the project's plies lie on a model, with their 0°.
+#[tauri::command(async)]
+fn get_model_plies(path: String, state: Shared, models: SharedModels) -> CmdResult<Vec<ModelPly>> {
+    let m = model(&models, &path)?;
+    let project = state.lock().unwrap().project.clone();
+    Ok(model_plies(&project, &m))
 }
 
 #[tauri::command]
@@ -948,6 +1023,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             app.manage(Mutex::new(AppState::fresh()));
+            app.manage(Mutex::new(Models::default()));
             let lib_path = app.path().app_config_dir().map(|d| d.join("materials.toml")).unwrap_or_else(|_| PathBuf::from("materials.toml"));
             let rolls_path = lib_path.with_file_name("rolls.toml");
             app.manage(Mutex::new(Library::load(lib_path)));
@@ -974,6 +1050,10 @@ fn main() {
             reload_sources,
             set_import,
             import_sources,
+            open_model,
+            flatten_faces,
+            add_step_ply,
+            get_model_plies,
             set_reference,
             set_variants,
             set_split,

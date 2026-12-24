@@ -137,7 +137,7 @@
         onblur={() => nameText.trim() && nameText !== active.name && onrename(nameText)}
         aria-label="Ply name"
       />
-      <p class="src">{active.file}{active.part !== active.file.replace(/\.dxf$/i, "") ? ` · part ${active.part}` : ""}</p>
+      <p class="src">{active.file}{!active.model_axis && active.part !== active.file.replace(/\.dxf$/i, "") ? ` · part ${active.part}` : ""}</p>
       <p class="src" title="Bounding box in the drawing, after units">{fmtSize(active.bbox)}</p>
     {/if}
   </section>
@@ -182,6 +182,7 @@
         <button onclick={() => onpick({ kind: "rotate", delta: 15 })} title="Turn +15° (⇧] or ⇧E)">+15</button>
       </div>
     </div>
+    {#if active.model_axis && !multi}<p class="hint">Unrolled from a 3D model: drawing X is the model's {active.model_axis} axis.</p>{/if}
     <div class="rules">
       <button onclick={() => onpick({ kind: "drawing-x" })}>Drawing X <kbd>X</kbd></button>
       <button onclick={() => onpick({ kind: "drawing-y" })}>Drawing Y <kbd>Y</kbd></button>

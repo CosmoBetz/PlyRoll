@@ -75,7 +75,8 @@ cd app && npm run tauri dev
 
 How to use it:
 
-1. **Import DXF…** (or drop files on the window). Every outline becomes a ply.
+1. **Import…** DXF drawings or STEP models (or drop them on the window). Every DXF outline becomes a ply; on a STEP
+   model you pick the faces, see [STEP models](#step-models).
    A line on a `FIBRE*` / `0DEG*` layer sets its 0° automatically.
 2. Set 0° on each ply in the large view:
    - **click an edge** that runs along 0°;
@@ -175,7 +176,7 @@ work on these projects. PlyRoll 1.0.0 cannot open them.
 
 ### Import settings
 
-**Reload DXFs** re-reads every file. 0° references are kept, and parts whose outline changed are flagged for a check.
+**Reload files** re-reads every DXF and STEP file. 0° references are kept, and parts whose outline changed are flagged for a check.
 **Import settings…** sets the units (from each file's `$INSUNITS`, or forced to mm / cm / m / inch for every file) and
 the join and gap tolerances, the same as `--units`, `--join-tol` and `--gap-tol` in the CLI. It lists each DXF with the
 units it declares. Applying re-reads every DXF in place. A ply whose outline only changed scale keeps its confirmed 0°;
@@ -183,6 +184,20 @@ any other change is flagged. Undo goes back. Tolerances are in mm after scaling,
 tolerance. The inspector shows each ply's size in mm, so a wrong unit is easy to spot.
 `plyroll convert job.csv` turns an existing job CSV into a project. `npm run dev` (in `app/`) runs the UI in a
 browser with demo data, for UI work without the desktop shell.
+
+### STEP models
+
+A STEP file opens in the **3D** view (⌘4).
+
+1. Click a face. ⇧-click adds a face, double-click adds all faces that go on smoothly.
+2. Check the flat outline. The arrow shows which side of the ply is up on the cutter; **Turn over** changes it.
+3. **Add ply**, then set its 0° and angles in **Plies**. Drawing X is the model's X axis (Y where X points out of the face).
+
+Lines on the model show the 0° of each ply. **Reload files** finds the same faces again after a change in CAD. If a face
+changed, the ply keeps its old outline and is flagged: pick the new faces and **Use for** that ply.
+
+Works for faces that are flat or bend one way, alone or joined over an edge. The picked surface itself is laid flat, so on
+a bend pick the side the ply lies on. `plyroll inspect part.step` lists the faces.
 
 ### Layup order
 
@@ -324,6 +339,8 @@ are ignored.
 
 ## Known limits
 
+- Faces of a STEP model that curve in two directions cannot be used: there is no draping yet. Plies further up a thick
+  laminate need a slightly different length round a bend, which is not worked out. Mesh files (STL) are not read.
 - Re-nesting around locked plies only fills the roll after the last locked ply, not the space between or beside them:
   that needs fixed obstacles in the solver, which sparrow does not support yet. It works on Mixed layouts only, and
   only in the app (the CLI always nests everything). There is no warm start either.

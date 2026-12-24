@@ -4,7 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
 import { open, save, ask } from "@tauri-apps/plugin-dialog";
 import type { Backend } from "./backend";
-import type { AppView, ImportReport, LibraryView, NestDone, NestProgress, NestStarted, RollsView, SourceFile } from "./types";
+import type { AppView, ImportReport, LibraryView, ModelData, ModelPly, NestDone, NestProgress, NestStarted, Pattern, RollsView, SourceFile } from "./types";
 
 type Imported = { view: AppView; report: ImportReport };
 
@@ -18,6 +18,10 @@ export const tauriBackend: Backend = {
   reload: () => invoke<Imported>("reload_sources"),
   setImport: (settings) => invoke<Imported>("set_import", { settings }),
   importSources: () => invoke<SourceFile[]>("import_sources"),
+  openModel: (path) => invoke<ModelData>("open_model", { path }),
+  flattenFaces: (path, faces, inside) => invoke<Pattern>("flatten_faces", { path, faces, inside }),
+  addStepPly: (path, faces, inside, name, id) => invoke<AppView>("add_step_ply", { path, faces, inside, name, id }),
+  modelPlies: (path) => invoke<ModelPly[]>("get_model_plies", { path }),
   setReference: (ids, pick) => invoke<AppView>("set_reference", { ids, pick }),
   setVariants: (ids, variants) => invoke<AppView>("set_variants", { ids, variants }),
   setSplit: (id, variant, split) => invoke<AppView>("set_split", { id, variant, split }),
@@ -65,8 +69,8 @@ export const tauriBackend: Backend = {
   async pickProjectToSave(suggested) {
     return (await save({ defaultPath: suggested, filters: [{ name: "PlyRoll project", extensions: ["plyroll"] }] })) ?? null;
   },
-  async pickDxfFiles() {
-    const r = await open({ multiple: true, directory: false, filters: [{ name: "DXF drawing", extensions: ["dxf", "DXF"] }] });
+  async pickImportFiles() {
+    const r = await open({ multiple: true, directory: false, filters: [{ name: "DXF drawing or STEP model", extensions: ["dxf", "DXF", "step", "STEP", "stp", "STP"] }] });
     if (!r) return [];
     return Array.isArray(r) ? r : [r];
   },

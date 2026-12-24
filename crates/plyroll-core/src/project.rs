@@ -3,7 +3,8 @@
 //!
 //! The geometry is cached in the project, so it opens even when the DXFs have
 //! moved. Re-importing a DXF keeps each part's 0° reference (matched by file
-//! and part name) and flags it for a re-check if the outline changed.
+//! and part name) and flags it for a re-check if the outline changed. A ply
+//! unrolled from a STEP file is matched by its faces (see `step`).
 //! Source paths are stored relative to the project file.
 //!
 //! The project also holds the job settings (material, time, sets) and the
@@ -19,14 +20,16 @@ use crate::kits::Grouping;
 use crate::materials::ExtraMaterial;
 use crate::model::{Layout, Material, PlyShape, RefOrigin, Shape, Variant};
 use crate::report::{RunInfo, Summary};
+use crate::step::{Flat, Model, StepRef, is_step};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path as FsPath, PathBuf};
 
 /// Newest project version this PlyRoll reads. A project is saved as version 1
-/// unless it has several materials: an older PlyRoll does not know them and
-/// would cut every ply from the first one, so it must refuse the file.
+/// unless it has several materials or plies from a STEP file: an older PlyRoll
+/// would cut every ply from the first material, or try to read the model as a
+/// DXF, so it must refuse the file.
 pub const PROJECT_VERSION: u32 = 2;
 pub const EXTENSION: &str = "plyroll";
 
@@ -143,6 +146,9 @@ pub struct ProjectPly {
     pub variants: Vec<Variant>,
     /// Fingerprint of the outline as imported (unmirrored).
     pub signature: Signature,
+    /// The faces of the 3D model it was unrolled from; None for a DXF part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,7 +228,7 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
-/// A DXF the project's plies come from.
+/// A DXF or STEP file the project's plies come from.
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceFile {
     pub path: PathBuf,
@@ -377,7 +383,7 @@ impl Project {
     pub fn save(&self, path: &FsPath) -> Result<()> {
         let base = abs_parent(path);
         let mut out = self.clone();
-        out.version = if self.multi() { 2 } else { 1 };
+        out.version = if self.multi() || self.plies.iter().any(|p| p.step.is_some()) { 2 } else { 1 };
         for ply in &mut out.plies {
             ply.shape.source_file = relative_to(&ply.shape.source_file, &base);
         }
@@ -401,6 +407,91 @@ impl Project {
         self.plies.iter_mut().find(|p| p.id == id).ok_or_else(|| anyhow!("no ply with id {id}"))
     }
 
+    /// Adds a ply unrolled from picked faces of a 3D model. Its 0° is not set
+    /// yet: x of the pattern is the model's X, which need not be the 0° axis.
+    pub fn add_step_ply(&mut self, model: &Model, flat: &Flat, name: &str) -> Result<u64> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("name must not be empty");
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let shape = step_shape(&canon(&model.file), flat, self.free_name(name));
+        self.plies.push(ProjectPly {
+            id,
+            part: format!("faces-{id}"),
+            reference: None,
+            confirmed: false,
+            note: None,
+            cosmetic: false,
+            variants: Vec::new(),
+            signature: Signature::of(&shape),
+            shape,
+            step: Some(flat.source.clone()),
+        });
+        Ok(id)
+    }
+
+    /// Gives a ply the outline of newly picked faces and keeps its name,
+    /// angles and place in the layup. A 0° it has must be looked at again.
+    pub fn repick_step_ply(&mut self, id: u64, model: &Model, flat: &Flat) -> Result<()> {
+        let ply = self.ply_mut(id)?;
+        let shape = step_shape(&canon(&model.file), flat, ply.shape.name.clone());
+        ply.part = format!("faces-{id}");
+        ply.signature = Signature::of(&shape);
+        ply.shape = shape;
+        ply.step = Some(flat.source.clone());
+        ply.relax_splits();
+        ply.confirmed = false;
+        ply.note = ply.reference.map(|_| "new faces picked; check the 0° reference".into());
+        Ok(())
+    }
+
+    /// `name`, or `name 2`, `name 3`, … when a ply has it already.
+    fn free_name(&self, name: &str) -> String {
+        let taken = |n: &str| self.plies.iter().any(|p| p.shape.name == n);
+        std::iter::once(name.to_string()).chain((2..).map(|k| format!("{name} {k}"))).find(|n| !taken(n)).unwrap_or_default()
+    }
+
+    /// Refreshes the plies of a STEP file. Only picked faces are read, and a
+    /// face that is no longer there leaves its ply as it was, flagged.
+    fn reload_step(&mut self, file: &FsPath, rep: &mut ImportReport) -> Result<()> {
+        let model = Model::load(file)?;
+        let fname = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        rep.warnings.extend(model.warnings.iter().map(|w| format!("{fname}: {w}")));
+        let tol = self.import.curve_tol;
+        for ply in self.plies.iter_mut().filter(|p| p.shape.source_file == file) {
+            let Some(src) = &ply.step else { continue };
+            let found = model.locate(src).ok_or_else(|| "the faces it was made from have changed".to_string());
+            let flat = found.and_then(|(faces, outside)| model.flatten(&faces, !outside, tol).map_err(|e| e.message));
+            match flat {
+                Ok(flat) => {
+                    let new = step_shape(file, &flat, ply.shape.name.clone());
+                    let sig = Signature::of(&new);
+                    if sig.matches(&ply.signature) {
+                        rep.unchanged += 1;
+                        continue;
+                    }
+                    ply.signature = sig;
+                    ply.shape = if ply.shape.mirrored_on_import { mirror_shape(&new) } else { new };
+                    ply.relax_splits();
+                    if ply.reference.is_some() {
+                        ply.confirmed = false;
+                        ply.note = Some("outline changed in the 3D model; check the 0° reference".into());
+                    }
+                    rep.changed += 1;
+                }
+                Err(why) => {
+                    ply.confirmed = false;
+                    ply.note = Some(format!("{why}; pick them again in the 3D view"));
+                    rep.warnings.push(format!("{fname}: '{}' keeps its old outline: {why}", ply.shape.name));
+                    rep.changed += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Imports DXF files. Parts already in the project (same file and part
     /// name) keep their reference, variants and flags; their geometry is
     /// refreshed and flagged for a re-check when the outline changed.
@@ -417,6 +508,13 @@ impl Project {
         let opts = self.import.options();
         for file in files {
             let file = canon(file);
+            if is_step(&file) {
+                if self.plies.iter().any(|p| p.shape.source_file == file) {
+                    self.reload_step(&file, &mut rep)?;
+                    continue;
+                }
+                bail!("{} is a 3D model: open it in the app's 3D view and pick the faces of each ply", file.display());
+            }
             let res = import_dxf(&file, &opts)?;
             let fname = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             rep.warnings.extend(res.warnings.into_iter().map(|w| format!("{fname}: {w}")));
@@ -464,6 +562,7 @@ impl Project {
                         variants: Vec::new(),
                         signature: sig,
                         shape,
+                        step: None,
                     };
                     if let Some(d) = ply.shape.layer_ref_deg {
                         ply.set_reference(d, RefOrigin::FromLayer);
@@ -497,7 +596,8 @@ impl Project {
         }
         let mut scale = BTreeMap::new();
         if settings.units != self.import.units {
-            for f in &files {
+            // A STEP file names its own unit; the override is for DXFs.
+            for f in files.iter().filter(|f| !is_step(f)) {
                 let k = units_scale(settings.units, f)? / units_scale(self.import.units, f)?;
                 scale.insert(f.clone(), k);
             }
@@ -522,7 +622,11 @@ impl Project {
                 None => {
                     let path = p.shape.source_file.clone();
                     let found = path.exists();
-                    let file_units = if found { crate::import::file_units(&path).ok() } else { None };
+                    let file_units = match found {
+                        true if is_step(&path) => crate::step::file_unit(&path).ok(),
+                        true => crate::import::file_units(&path).ok(),
+                        false => None,
+                    };
                     files.push(SourceFile { path, found, file_units, plies: 1 });
                 }
             }
@@ -942,6 +1046,10 @@ fn rescaled_signature(stored: &Shape, k: f64) -> Signature {
         ..stored.clone()
     };
     Signature::of(&if stored.mirrored_on_import { mirror_shape(&scaled) } else { scaled })
+}
+
+fn step_shape(file: &FsPath, flat: &Flat, name: String) -> Shape {
+    Shape { name, source_file: file.to_path_buf(), outer: flat.outer.clone(), holes: flat.holes.clone(), marks: Vec::new(), layer_ref_deg: None, mirrored_on_import: false }
 }
 
 pub fn mirror_shape(s: &Shape) -> Shape {

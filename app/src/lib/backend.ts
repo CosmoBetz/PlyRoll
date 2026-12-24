@@ -2,7 +2,7 @@
 // implementation calls Rust commands; the mock lets the editor run in a
 // plain browser (npm run dev) with real demo data.
 
-import type { AppView, Edit, ImportReport, ImportSettings, JobSettings, LayupStep, LibraryView, Material, NestDone, NestProgress, NestStarted, RefPick, Roll, RollsView, SourceFile, Split, Variant } from "./types";
+import type { AppView, Edit, ImportReport, ImportSettings, JobSettings, LayupStep, LibraryView, Material, ModelData, ModelPly, NestDone, NestProgress, NestStarted, Pattern, RefPick, Roll, RollsView, SourceFile, Split, Variant } from "./types";
 
 export interface Backend {
   readonly kind: "tauri" | "mock";
@@ -16,6 +16,14 @@ export interface Backend {
   setImport(settings: ImportSettings): Promise<{ view: AppView; report: ImportReport }>;
   /** The project's DXFs and the units each declares. */
   importSources(): Promise<SourceFile[]>;
+  // 3D models (STEP)
+  openModel(path: string): Promise<ModelData>;
+  /** Lays faces flat to look at; `inside`: seen from the inner side of the first. */
+  flattenFaces(path: string, faces: number[], inside: boolean): Promise<Pattern>;
+  /** Adds faces as a ply, or with `id` gives that ply their outline. */
+  addStepPly(path: string, faces: number[], inside: boolean, name: string, id: number | null): Promise<AppView>;
+  /** Where the project's plies lie on a model. */
+  modelPlies(path: string): Promise<ModelPly[]>;
   setReference(ids: number[], pick: RefPick): Promise<AppView>;
   setVariants(ids: number[], variants: Variant[]): Promise<AppView>;
   /** Sets (or with null removes) the split of one angle of a ply. */
@@ -69,7 +77,8 @@ export interface Backend {
   // Native dialogs
   pickProjectToOpen(): Promise<string | null>;
   pickProjectToSave(suggested: string): Promise<string | null>;
-  pickDxfFiles(): Promise<string[]>;
+  /** DXF drawings and STEP models. */
+  pickImportFiles(): Promise<string[]>;
   pickMaterialsFile(): Promise<string | null>;
   /** Opens at `defaultPath` when given (e.g. the project's folder). */
   pickFolder(defaultPath?: string): Promise<string | null>;

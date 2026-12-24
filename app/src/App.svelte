@@ -27,7 +27,13 @@
   let toasts = $state<{ id: number; kind: "info" | "error"; text: string }[]>([]);
   let editor = $state<Editor>();
   let toastSeq = 0;
-  let mode = $state<"plies" | "nest" | "layup">("plies");
+  let mode = $state<"model" | "plies" | "nest" | "layup">("plies");
+  /** STEP files opened in this session; those of the plies come with the project. */
+  let opened = $state<string[]>([]);
+  let modelPath = $state<string | null>(null);
+  let modelSeq = $state(0);
+  const models = $derived([...new Set([...(view?.models ?? []), ...opened])]);
+  const modelShown = $derived(modelPath && models.includes(modelPath) ? modelPath : (models[0] ?? null));
   let library = $state<LibraryView>({ path: "", materials: [], error: null });
   let showMaterials = $state(false);
   let rolls = $state<RollsView>({ path: "", rolls: [], error: null, today: "" });
@@ -149,7 +155,7 @@
     for (const w of r.warnings.slice(0, 6)) toast(w, "error");
     if (r.warnings.length > 6) toast(`…and ${r.warnings.length - 6} more warnings`, "error");
     if (view?.import.units === "auto" && r.warnings.some((w) => w.includes("$INSUNITS"))) {
-      toast("Wrong size? Set the units in Import settings (next to Reload DXFs).");
+      toast("Wrong size? Set the units in Import settings (next to Reload files).");
     }
   }
 
@@ -179,9 +185,30 @@
     }
   }
 
+  const isStep = (p: string) => /\.(step|stp|p21)$/i.test(p);
+  function openModels(paths: string[]) {
+    opened = [...new Set([...opened, ...paths])];
+    modelPath = paths[0];
+    mode = "model";
+  }
+  /** Adds faces of the model as a ply, or gives ply `id` their outline. */
+  async function addStepPly(faces: number[], inside: boolean, name: string, id: number | null): Promise<boolean> {
+    if (!backend || !modelShown) return false;
+    const before = new Set(plies.map((p) => p.id));
+    if (!(await run(() => backend!.addStepPly(modelShown!, faces, inside, name, id)))) return false;
+    const ply = plies.find((p) => (id == null ? !before.has(p.id) : p.id === id));
+    if (!ply) return true;
+    select(ply.id);
+    toast(id == null ? `Added ${ply.name}. Set its 0° and angles in the Plies view.` : `${ply.name} has the new outline. Check its 0° in the Plies view.`);
+    return true;
+  }
+
   async function importFiles(paths?: string[]) {
     if (!backend) return;
-    const files = paths ?? (await backend.pickDxfFiles());
+    const all = paths ?? (await backend.pickImportFiles());
+    const steps = all.filter(isStep);
+    if (steps.length) openModels(steps);
+    const files = all.filter((p) => !isStep(p));
     if (files.length === 0) return;
     const before = new Set(plies.map((p) => p.id));
     try {
@@ -203,6 +230,7 @@
     try {
       const { view: v, report } = await backend.reload();
       show(v);
+      modelSeq++;
       reportImport(report);
     } catch (e) {
       toast(String(e), "error");
@@ -219,6 +247,8 @@
     activeId = null;
     live = null;
     queue = [];
+    opened = [];
+    if (mode === "model") mode = "plies";
     await run(() => backend!.newProject());
   }
 
@@ -230,6 +260,8 @@
     activeId = null;
     live = null;
     queue = [];
+    opened = [];
+    if (mode === "model") mode = "plies";
     await run(() => backend!.openProject(path), "Project opened");
   }
 
@@ -459,6 +491,7 @@
         "1": () => (commitField(), (mode = "plies")),
         "2": () => (commitField(), (mode = "nest")),
         "3": () => (mode = "layup"),
+        "4": () => (commitField(), models.length ? (mode = "model") : importFiles()),
         s: () => save(e.shiftKey),
         o: openProject,
         i: () => importFiles(),
@@ -549,7 +582,7 @@
         done: nestDone,
       });
       unlisten = await backend.onFileDrop((paths) => {
-        const dxf = paths.filter((p) => /\.dxf$/i.test(p));
+        const dxf = paths.filter((p) => /\.dxf$/i.test(p) || isStep(p));
         const proj = paths.find((p) => /\.plyroll$/i.test(p));
         if (dxf.length) importFiles(dxf);
         else if (proj)
@@ -560,7 +593,7 @@
               run(() => backend!.openProject(proj), "Project opened");
             }
           });
-        else toast("Drop DXF files or a .plyroll project", "error");
+        else toast("Drop DXF files, STEP models or a .plyroll project", "error");
       });
       await backend.onCloseRequested(() => !!view?.dirty);
     })();
@@ -577,6 +610,9 @@
   <header>
     <div class="brand">PlyRoll</div>
     <div class="tabs" role="tablist">
+      {#if models.length}
+        <button role="tab" aria-selected={mode === "model"} class:on={mode === "model"} onclick={() => (mode = "model")} title="Pick plies on the 3D model (⌘4)">3D</button>
+      {/if}
       <button role="tab" aria-selected={mode === "plies"} class:on={mode === "plies"} onclick={() => (mode = "plies")} title="Plies and 0° references (⌘1)">Plies</button>
       <button role="tab" aria-selected={mode === "nest"} class:on={mode === "nest"} onclick={() => (mode = "nest")} title="Material, nesting and cut files (⌘2)"
         >Nest{#if live}<span class="pulse" title="Nesting"></span>{:else if view?.nests.some((n) => n.used && n.result && !n.result.fresh)}<span class="stale-dot" title="Result out of date"></span>{/if}</button
@@ -591,8 +627,8 @@
       <button onclick={() => save(false)} title="Save (⌘S, ⇧⌘S = Save as)">Save</button>
     </div>
     <div class="group">
-      <button class="primary" onclick={() => importFiles()} title="Import DXF files (⌘I) — or drop them on the window">Import DXF…</button>
-      <button onclick={reload} disabled={!plies.length} title="Re-read every DXF; 0° references are kept, changed outlines are flagged">Reload DXFs</button>
+      <button class="primary" onclick={() => importFiles()} title="Import DXF drawings or STEP models (⌘I) — or drop them on the window">Import…</button>
+      <button onclick={reload} disabled={!plies.length} title="Re-read every DXF and STEP file; 0° references are kept, changed outlines are flagged">Reload files</button>
       <button onclick={openImportSettings} title="Units and gap tolerances for reading DXFs">Import settings…</button>
     </div>
     <div class="group">
@@ -618,13 +654,32 @@
 
   {#if !view}
     <div class="empty"><p>Loading…</p></div>
+  {:else if mode === "model" && modelShown && backend}
+    {#await import("./lib/ModelView.svelte")}
+      <div class="empty"><p>Loading…</p></div>
+    {:then { default: ModelView }}
+      <ModelView
+        {view}
+        {backend}
+        paths={models}
+        path={modelShown}
+        seq={modelSeq}
+        active={activeId}
+        keys={!showMaterials && !showImport && !showRolls && !showHelp}
+        onpath={(p) => (modelPath = p)}
+        onopen={() => importFiles()}
+        onadd={addStepPly}
+        onply={(id, open) => (select(id), open && (mode = "plies"))}
+        onfail={(m) => toast(m, "error")}
+      />
+    {/await}
   {:else if plies.length === 0}
     <div class="empty">
       <div class="drop">
         <h1>Set the fibre direction of every ply</h1>
-        <p>Import the DXF outlines exported from CAD. Then mark which way 0° runs on each shape and list the ply angles you need.</p>
-        <button class="primary big" onclick={() => importFiles()}>Import DXF files…</button>
-        <p class="hint">or drop DXF files here · <button class="link" onclick={openProject}>open a project</button></p>
+        <p>Import the DXF outlines exported from CAD, or a STEP model and pick the faces of each ply. Then mark which way 0° runs on each shape and list the ply angles you need.</p>
+        <button class="primary big" onclick={() => importFiles()}>Import DXF or STEP files…</button>
+        <p class="hint">or drop files here · <button class="link" onclick={openProject}>open a project</button></p>
       </div>
     </div>
   {:else if mode === "nest" && nest}

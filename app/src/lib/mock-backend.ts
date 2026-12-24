@@ -3,7 +3,7 @@
 // geometry rules are simplified and nothing is saved.
 
 import type { Backend } from "./backend";
-import type { AppView, Edit, ImportSettings, JobSettings, LayoutShapes, LayupState, LayupStep, Material, MaterialNest, NestDone, NestProgress, Placement, Ply, RefOrigin, RefPick, ResultView, Roll, RollsView } from "./types";
+import type { AppView, Edit, ImportSettings, JobSettings, LayoutShapes, LayupState, LayupStep, Material, MaterialNest, ModelData, NestDone, NestProgress, Pattern, Placement, Ply, RefOrigin, RefPick, ResultView, Roll, RollsView } from "./types";
 import { longestEdge, normAxis, totalQty } from "./geo";
 import { boxOf, clashes, placedOutline } from "./collide";
 import { autoLines, cutPieces, widthAcross } from "./split";
@@ -161,6 +161,16 @@ function fakeNest(plies: Ply[], job: JobSettings, m: Material, shuffle: number):
   return { shapes, placements, length };
 }
 
+// The 3D demo, written by `cargo run -p plyroll-core --example step_mock`.
+type DemoFlat = { faces: number[]; inside: boolean; pattern: Pattern; ply: { ply: Ply; lines: number[] } | null };
+type DemoModel = { view: ModelData; flats: DemoFlat[] };
+const demoModel = async () => (await import("../mock/demo-model.json")).default as unknown as DemoModel;
+/** Any order of the same faces; the side is that of the first. */
+async function demoFlat(faces: number[], inside: boolean): Promise<DemoFlat | undefined> {
+  return (await demoModel()).flats.find((f) => f.inside === inside && f.faces.length === faces.length && f.faces.every((x) => faces.includes(x)));
+}
+const stepPicks = new Map<number, { faces: number[]; inside: boolean }>();
+
 export function createMockBackend(): Backend {
   let plies: Ply[] = structuredClone(demo as unknown as Ply[]);
   let job: JobSettings = { material: null, time_s: 30, sets: 1, grouping: "global" };
@@ -285,6 +295,7 @@ export function createMockBackend(): Backend {
       job: structuredClone(job),
       import: structuredClone(importSettings),
       nests: nestViews(),
+      models: plies.some((p) => stepPicks.has(p.id)) ? ["bracket.step"] : [],
       running: running?.id ?? null,
       layups: structuredClone(layupStates(plies, layups)),
     };
@@ -488,6 +499,35 @@ export function createMockBackend(): Backend {
       const { key } = slot(name);
       return change(ids, (p) => p.variants.forEach((v) => (v.material = key)));
     },
+    openModel: async (path) => {
+      if (!/bracket\.step$/.test(path)) throw `${path} is not part of the browser preview`;
+      return (await demoModel()).view;
+    },
+    flattenFaces: async (_, faces, inside) => (await demoFlat(faces, inside))?.pattern ?? { refused: { message: "The browser preview only knows a few picks of this model.", faces } },
+    addStepPly: async (path, faces, inside, name, id) => {
+      const f = await demoFlat(faces, inside);
+      if (!f?.ply) throw "this pick is not part of the browser preview";
+      const snap = snapshot();
+      undo.push(snap);
+      redo = [];
+      dirty = true;
+      const old = plies.find((p) => p.id === id);
+      const next: Ply = { ...structuredClone(f.ply.ply), id: id ?? Math.max(0, ...plies.map((p) => p.id)) + 1, name: old?.name ?? name, file: path };
+      if (old) Object.assign(old, { ...next, variants: old.variants, ref_deg: old.ref_deg, ref_origin: old.ref_origin, status: old.ref_deg == null ? "unset" : "check", note: "new faces picked; check the 0° reference" });
+      else plies.push(next);
+      stepPicks.set(next.id, { faces, inside });
+      return view();
+    },
+    modelPlies: async () =>
+      Promise.all(
+        plies
+          .filter((p) => stepPicks.has(p.id))
+          .map(async (p) => {
+            const s = stepPicks.get(p.id)!;
+            // The preview only has lines for 0° along x.
+            return { id: p.id, ...s, lines: p.ref_deg === 0 ? ((await demoFlat(s.faces, s.inside))?.ply?.lines ?? []) : [] };
+          }),
+      ),
     setLayup: async (kit, steps, notes) => {
       const old = layupStates(plies, layups).find((l) => l.kit === kit);
       if (!old) throw "there are no plies to lay up in this kit";
@@ -733,7 +773,7 @@ export function createMockBackend(): Backend {
     exportResult: () => Promise.reject("exporting cut files needs the desktop app"),
     pickProjectToOpen: async () => null,
     pickProjectToSave: async () => null,
-    pickDxfFiles: async () => [],
+    pickImportFiles: async () => ["bracket.step"],
     pickMaterialsFile: async () => null,
     pickFolder: async () => null,
     confirm: async (message) => window.confirm(message),

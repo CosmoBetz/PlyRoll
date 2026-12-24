@@ -1,6 +1,14 @@
 # PlyRoll — plan for a free, local 2D nesting tool for prepreg plies
 
-Status: revised 2026-12-24. **Phase 1 (CLI) is built. Phase 2 has the orientation editor, material library, job settings, live nesting, saved results, cut-file export, reports and import settings. Phase 3 has kit-by-kit nesting, roll inventory, 1:1 tiled templates, hand editing of a nest, splitting plies that are wider than the roll, filling holes with other plies, DXF ply drawings for the plybook, a layup order with a PDF plybook, and several materials in one project. Cutter formats (HPGL, G-code, cut sequencing) are deferred: the cutting shop's own software makes the NC code from the DXF.** See the README for usage.
+Status: revised 2026-12-24. **Phase 1 (CLI) is built. Phase 2 has the orientation editor, material library, job settings, live nesting, saved results, cut-file export, reports and import settings. Phase 3 has kit-by-kit nesting, roll inventory, 1:1 tiled templates, hand editing of a nest, splitting plies that are wider than the roll, filling holes with other plies, DXF ply drawings for the plybook, a layup order with a PDF plybook, several materials in one project, and STEP import with a 3D view. Cutter formats (HPGL, G-code, cut sequencing) are deferred: the cutting shop's own software makes the NC code from the DXF.** See the README for usage.
+
+**Phase 3, STEP import and 3D view:**
+- **Reader:** `step-io` (pure Rust, pinned, API still experimental) is used only in `plyroll-core::step`. Its results are tested against OpenCascade on the files in `tests/data/step` (`make.py` writes them).
+- **Flattening:** exact cases only: planes, cylinders, cones and extruded curves, recognised by shape, so spline versions work too. Connected faces unroll over their shared edges. Tubes are cut open along a line. Anything curved in two directions is refused with the reason.
+- **Side and direction:** the pattern is seen from a chosen side of the first picked face. Its x is the model's X (Y where X points out of the face). 0° is never set automatically.
+- **Reload:** a ply remembers its faces by area, perimeter and position (`ProjectPly.step`). A face that is not found again flags the ply, which keeps its old outline and cannot be nested until it is checked.
+- **Files:** a project with STEP plies is saved as version 2.
+- **Not done:** draping with a shear map, darts, length change through a thick laminate, laps, 3D pictures in the plybook, STL.
 
 **Phase 3, several materials in one project:**
 - **Model:** the material belongs to the angle row (`Variant.material`; none = the project's first material). Further materials, each with its roll, are in `job.more_materials`. They are only added, replaced or removed through `materials.rs`, which also updates the rows and layup steps. A material that still has plies cannot be removed.
@@ -193,7 +201,7 @@ Source: [Nest & Cut feature page](https://nestandcut.com/nesting-software-featur
 | Multiple sheets of different sizes and shapes | Rolls first; remnant sheets later | Rolls in MVP, remnants later |
 | Multiplicity (repeat a few layouts) | Useful for production runs of N identical layups | Later |
 | Standard parts gallery | Low value (plies come from CAD) | Rectangles/strips only |
-| STEP 3D unfolding | Ply flattening is draping, done in CAD (Fusion, SolidWorks, CATIA CPD, Fibersim) | Drop |
+| STEP 3D unfolding | Saves the unfold and DXF export in CAD. Faces curved in two directions need draping | Done for faces that bend one way (see Phase 3); draping later |
 | Lead-in/lead-out, bridges, micro-joints, vaporization | Thermal-cutting features | Drop |
 | Optimized cut sequence | Useful for knife travel | Adapt for knife cutting (§5.6) |
 | NC post-processors (Amada, Bystronic…) | Need *knife cutter / plotter* formats instead | Adapt: DXF, HPGL/PLT, G-code, configurable templates |

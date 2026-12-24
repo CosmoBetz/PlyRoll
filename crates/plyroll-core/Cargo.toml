@@ -22,3 +22,5 @@ csv.workspace = true
 toml.workspace = true
 pdf-writer.workspace = true
 miniz_oxide.workspace = true
+step-io.workspace = true
+spade.workspace = true

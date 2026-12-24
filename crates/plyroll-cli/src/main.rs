@@ -722,13 +722,42 @@ fn print_nest(n: &JobNest) -> bool {
     true
 }
 
+/// Lists the faces of a STEP model by part, and whether each lies flat.
+fn inspect_step(f: &std::path::Path) -> bool {
+    let v = match plyroll_core::step::Model::load(f) {
+        Ok(m) => m.view(),
+        Err(e) => {
+            println!("  error: {e:#}");
+            return false;
+        }
+    };
+    for (b, name) in v.bodies.iter().enumerate() {
+        println!("  {name}");
+        for (i, x) in v.faces.iter().enumerate().filter(|x| x.1.body == b) {
+            match x.area {
+                Some(a) => println!("    face {:<5} {:<14} area {a:>10.1} mm²", i + 1, x.kind),
+                None => println!("    face {:<5} cannot be a ply: {}", i + 1, x.reason.as_deref().unwrap_or("unreadable")),
+            }
+        }
+    }
+    for w in &v.warnings {
+        println!("  warning: {w}");
+    }
+    println!("  Pick the faces of each ply in the app's 3D view.");
+    true
+}
+
 fn inspect(files: &[PathBuf], opts: &ImportOptions) -> Result<i32> {
     if files.is_empty() {
-        bail!("give one or more DXF files");
+        bail!("give one or more DXF or STEP files");
     }
     let mut failed = false;
     for f in files {
         println!("{}", f.display());
+        if plyroll_core::step::is_step(f) {
+            failed |= !inspect_step(f);
+            continue;
+        }
         match import_dxf(f, opts) {
             Ok(res) => {
                 for s in &res.shapes {

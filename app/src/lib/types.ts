@@ -73,6 +73,8 @@ export interface Ply {
   layer_ref_deg: number | null;
   cosmetic: boolean;
   mirrored: boolean;
+  /** For a ply from a 3D model: the model axis along x of the drawing. */
+  model_axis?: "X" | "Y" | null;
   variants: Variant[];
   total_qty: number;
   area: number;
@@ -108,6 +110,8 @@ export interface AppView {
   too_wide: number;
   /** Layup order of every kit, checked against the quantities. */
   layups: LayupState[];
+  /** STEP files the plies come from. */
+  models: string[];
 }
 
 /** One material of the project and its last nest. */
@@ -399,4 +403,57 @@ export interface LiveNest {
   stopping: boolean;
   sections: LayoutSection[];
   section: SectionProgress | null;
+}
+
+/** A STEP model for the 3D view. Three numbers per vertex. */
+export interface ModelData {
+  file: string;
+  unit: string | null;
+  bodies: string[];
+  positions: number[];
+  normals: number[];
+  /** Three per triangle, counter-clockwise from outside. */
+  index: number[];
+  faces: {
+    body: number;
+    start: number;
+    count: number;
+    kind: string;
+    area: number | null;
+    /** Why it cannot be a ply. */
+    reason: string | null;
+    /** Faces across an edge without a kink. */
+    smooth: number[];
+  }[];
+  edges: number[][];
+  warnings: string[];
+}
+
+/** Picked faces laid flat. */
+export interface FlatPattern {
+  outline: [number, number][];
+  holes: [number, number][][];
+  width: number;
+  height: number;
+  area: number;
+  /** Model axis along x. */
+  axis: "X" | "Y";
+  cut_open: boolean;
+  /** Per picked face: its inner side is seen. */
+  inside: boolean[];
+  name: string;
+}
+export interface Refusal {
+  message: string;
+  faces: number[];
+}
+export type Pattern = { flat: FlatPattern } | { refused: Refusal };
+
+export interface ModelPly {
+  id: number;
+  /** Empty when they are no longer in the model. */
+  faces: number[];
+  inside: boolean;
+  /** Along 0° on the faces, six numbers each. */
+  lines: number[];
 }

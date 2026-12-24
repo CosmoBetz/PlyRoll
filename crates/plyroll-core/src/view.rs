@@ -4,6 +4,7 @@
 use crate::geom::{BBox, FlattenMode, Path};
 use crate::model::{RefOrigin, Variant};
 use crate::project::{PlyStatus, Project, ProjectPly};
+use crate::step::{Flat, Model};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -31,6 +32,8 @@ pub struct PlyView {
     pub layer_ref_deg: Option<f64>,
     pub cosmetic: bool,
     pub mirrored: bool,
+    /// For a ply from a 3D model: the model axis along x of the drawing.
+    pub model_axis: Option<char>,
     pub variants: Vec<Variant>,
     pub total_qty: u32,
     pub area: f64,
@@ -143,6 +146,7 @@ pub fn ply_view<'a>(p: &ProjectPly, material: impl Fn(&Variant) -> Option<&'a cr
         layer_ref_deg: s.layer_ref_deg,
         cosmetic: p.cosmetic,
         mirrored: s.mirrored_on_import,
+        model_axis: p.step.as_ref().map(|s| s.axis),
         variants: p.variants.clone(),
         total_qty: p.total_qty(),
         area: s.area(0.05),
@@ -275,4 +279,68 @@ pub fn result_view(project: &Project, r: &crate::project::NestResult) -> ResultV
         key: crate::rolls::result_key(&r.fingerprint, r.run.seed),
         locked: r.locked.clone(),
     }
+}
+
+/// A pattern unrolled from picked faces, before it becomes a ply.
+#[derive(Clone, Debug, Serialize)]
+pub struct FlatView {
+    pub outline: Vec<[f64; 2]>,
+    pub holes: Vec<Vec<[f64; 2]>>,
+    pub width: f64,
+    pub height: f64,
+    pub area: f64,
+    pub axis: char,
+    pub cut_open: bool,
+    /// For each picked face, whether its inner side is seen.
+    pub inside: Vec<bool>,
+    /// Suggested ply name.
+    pub name: String,
+}
+
+pub fn flat_view(model: &Model, faces: &[usize], flat: &Flat) -> FlatView {
+    let bb = BBox::of(&flat.outer.flatten(0.05, FlattenMode::Inscribed));
+    let tol = (bb.width().max(bb.height()) * 0.0005).clamp(0.01, 0.5);
+    let area = |p: &Path| crate::geom::signed_area(&p.flatten(0.01, FlattenMode::Inscribed)).abs();
+    FlatView {
+        outline: pts(&flat.outer, tol),
+        holes: flat.holes.iter().map(|h| pts(h, tol)).collect(),
+        width: bb.width(),
+        height: bb.height(),
+        area: area(&flat.outer) - flat.holes.iter().map(area).sum::<f64>(),
+        axis: flat.source.axis,
+        cut_open: flat.cut_open,
+        inside: flat.inside.clone(),
+        name: model.suggest_name(faces),
+    }
+}
+
+/// Where a ply lies on its 3D model.
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelPly {
+    pub id: u64,
+    /// Empty when the faces are no longer in the model.
+    pub faces: Vec<usize>,
+    /// The ply shows the inner side of its first face.
+    pub inside: bool,
+    /// Lines along its 0° on the faces, six numbers each; empty without a 0°.
+    pub lines: Vec<f32>,
+}
+
+/// The project's plies on a model, with their 0° drawn on the faces.
+pub fn model_plies(proj: &Project, model: &Model) -> Vec<ModelPly> {
+    let file = crate::project::canon(&model.file);
+    let of = |p: &ProjectPly| {
+        let gone = ModelPly { id: p.id, faces: vec![], inside: false, lines: vec![] };
+        let Some((faces, outside)) = p.step.as_ref().and_then(|s| model.locate(s)) else { return gone };
+        let lines = match (p.reference, model.flatten(&faces, !outside, 0.05)) {
+            (Some(r), Ok(f)) => {
+                let bb = BBox::of(&f.outer.flatten(0.5, FlattenMode::Inscribed));
+                let gap = (bb.width().max(bb.height()) / 14.0).max(2.0);
+                model.fibre_lines(&f.place, if p.shape.mirrored_on_import { -r.deg } else { r.deg }, gap)
+            }
+            _ => vec![],
+        };
+        ModelPly { id: p.id, faces, inside: outside == p.shape.mirrored_on_import, lines }
+    };
+    proj.plies.iter().filter(|p| p.step.is_some() && p.shape.source_file == file).map(of).collect()
 }
