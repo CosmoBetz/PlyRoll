@@ -54,6 +54,10 @@ pub struct Variant {
     /// Absent when not split, so plies without a split hash as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<crate::split::Split>,
+    /// Name of the material it is cut from; None = the project's first
+    /// material (see `materials`). Always None in the plies of a nest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
 }
 
 /// A shape with its 0° reference and the angles it must be cut at.

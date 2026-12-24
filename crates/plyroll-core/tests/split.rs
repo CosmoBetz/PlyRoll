@@ -191,7 +191,7 @@ fn wide_ply(angle: f64) -> PlyShape {
         ref_deg: 0.0,
         ref_origin: RefOrigin::DrawingX,
         cosmetic: false,
-        variants: vec![Variant { angle_deg: angle, qty: 2, kit: Some("A".into()), split: Some(Split::Auto { overlap: 0.0, pieces: None }) }],
+        variants: vec![Variant { angle_deg: angle, qty: 2, kit: Some("A".into()), split: Some(Split::Auto { overlap: 0.0, pieces: None }), material: None }],
     }
 }
 
@@ -242,7 +242,7 @@ fn automatic_cut_goes_where_the_ply_is_narrow() {
         ref_deg: 0.0,
         ref_origin: RefOrigin::DrawingX,
         cosmetic: false,
-        variants: vec![Variant { angle_deg: 0.0, qty: 1, kit: None, split: Some(Split::Auto { overlap: 0.0, pieces: None }) }],
+        variants: vec![Variant { angle_deg: 0.0, qty: 1, kit: None, split: Some(Split::Auto { overlap: 0.0, pieces: None }), material: None }],
     };
     let m = ud();
     let lines = split::lines_for(&ply, &ply.variants[0], ply.variants[0].split.as_ref().unwrap(), &m).unwrap();
@@ -255,7 +255,7 @@ fn automatic_cut_goes_where_the_ply_is_narrow() {
 fn expand_names_and_keeps_kits() {
     let m = ud();
     let mut ply = wide_ply(90.0);
-    ply.variants.push(Variant { angle_deg: 0.0, qty: 3, kit: None, split: None });
+    ply.variants.push(Variant { angle_deg: 0.0, qty: 3, kit: None, split: None, material: None });
     let (plies, ids) = split::expand(&[ply], &[7], &m).unwrap();
     assert_eq!(ids.len(), plies.len());
     assert!(ids.iter().all(|&i| i == 7));
@@ -275,7 +275,7 @@ fn expand_names_and_keeps_kits() {
 #[test]
 fn saved_nests_stay_current_without_splits() {
     // Variant without a split serialises exactly as before.
-    let v = Variant { angle_deg: 45.0, qty: 2, kit: None, split: None };
+    let v = Variant { angle_deg: 45.0, qty: 2, kit: None, split: None, material: None };
     assert_eq!(serde_json::to_string(&v).unwrap(), r#"{"angle_deg":45.0,"qty":2,"kit":null}"#);
     let back: Variant = serde_json::from_str(r#"{"angle_deg":45.0,"qty":2,"kit":null}"#).unwrap();
     assert_eq!(back, v);
@@ -403,7 +403,7 @@ fn a_ply_that_fits_can_still_be_split() {
         ref_deg: 0.0,
         ref_origin: RefOrigin::DrawingX,
         cosmetic: false,
-        variants: vec![Variant { angle_deg: 0.0, qty: 1, kit: None, split: Some(Split::Auto { overlap: 0.0, pieces: Some(2) }) }],
+        variants: vec![Variant { angle_deg: 0.0, qty: 1, kit: None, split: Some(Split::Auto { overlap: 0.0, pieces: Some(2) }), material: None }],
     };
     assert!(split::fits(&ply.shape.outer, 0.0, &m, false));
     let (plies, _) = split::expand(std::slice::from_ref(&ply), &[1], &m).unwrap();

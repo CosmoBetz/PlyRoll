@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use plyroll_core::drawings::{Files, PlyDrawings, Turn};
@@ -11,12 +11,13 @@ use plyroll_core::export;
 use plyroll_core::geom::{BBox, FlattenMode};
 use plyroll_core::import::{ImportOptions, UnitsOverride, import_dxf};
 use plyroll_core::job::{load_job, load_materials, read_job_csv};
-use plyroll_core::model::{Material, PlyShape};
+use plyroll_core::model::{Layout, Material, PlyShape};
 use plyroll_core::project::{self, Project};
-use plyroll_core::report::{OutputOptions, ReportMeta, RunInfo, summarize, today_utc, write_outputs};
+use plyroll_core::report::{JobNest, OutputOptions, ReportMeta, RunInfo, summarize, today_utc, write_job};
 use plyroll_core::rolls::{RollInfo, load_rolls, result_key};
 use plyroll_core::template::Paper;
 use plyroll_core::kits::{self, Grouping};
+use plyroll_core::layup::{self, BookNest, LayupStatus};
 use plyroll_nest::{NestOptions, nest_job};
 
 #[derive(Parser)]
@@ -89,7 +90,7 @@ struct JobArgs {
     #[arg(long)]
     materials: Option<PathBuf>,
     /// Material name from the library. Optional for a .plyroll project that
-    /// already has a material.
+    /// already has a material; not for a project with several, which are all nested.
     #[arg(long, short)]
     material: Option<String>,
     /// Output folder.
@@ -119,10 +120,17 @@ struct OutArgs {
     /// ply-drawings.dxf (one-file). Default: the project's setting, else per-ply.
     #[arg(long, value_enum)]
     ply_drawing_files: Option<DrawingFilesArg>,
+    /// Also write plybook.pdf: layup sheets with cut numbers and a drawing of
+    /// every ply in layup order. Needs a .plyroll project with a confirmed
+    /// layup order for every kit. --plybook false leaves it out. Default: the
+    /// project's setting.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    plybook: Option<bool>,
     /// Roll from the inventory to cut from (its id); its batch goes on the
-    /// report and labels. Default: the project's roll.
+    /// report and labels. With several materials, give it once for each roll.
+    /// Default: the project's rolls.
     #[arg(long)]
-    roll: Option<String>,
+    roll: Vec<String>,
     /// Roll inventory (TOML). Default: rolls.toml next to the job file.
     #[arg(long)]
     rolls: Option<PathBuf>,
@@ -180,7 +188,7 @@ enum Cmd {
     Nest {
         #[command(flatten)]
         job: JobArgs,
-        /// Optimisation time in seconds (default: the project's time, else 60).
+        /// Optimisation time in seconds, for each material (default: the project's time, else 60).
         #[arg(long, short)]
         time: Option<u64>,
         /// Random seed. Runs differ anyway when several threads race against the time limit.
@@ -211,6 +219,11 @@ enum Cmd {
         out: PathBuf,
         #[command(flatten)]
         extra: OutArgs,
+    },
+    /// List the layup order of every kit in a .plyroll project (set in the app).
+    Layup {
+        /// The project.
+        project: PathBuf,
     },
     /// List the rolls in the inventory.
     Rolls {
@@ -272,10 +285,35 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Cmd::Check { job } => {
-            let (plies, material, _) = prepare(&job)?;
-            println!("{} ply shapes, material {} ({:.0} mm roll, {:.0} mm usable)", plies.len(), material.name, material.roll_width, material.usable_width());
-            print_ply_table(&plies);
+            for On { plies, material, .. } in &prepare(&job)?.nests {
+                println!("{} ply shapes, material {} ({:.0} mm roll, {:.0} mm usable)", plies.len(), material.name, material.roll_width, material.usable_width());
+                print_ply_table(plies);
+            }
             println!("\nwrote {}", job.out.join("orientation.svg").display());
+            Ok(0)
+        }
+        Cmd::Layup { project } => {
+            let proj = Project::load(&project)?;
+            let states = proj.layup_states();
+            if states.is_empty() {
+                println!("no plies with quantities in {}", project.display());
+            }
+            for s in &states {
+                let status = match s.status {
+                    LayupStatus::Unset => "no order set; listed in project order",
+                    LayupStatus::Check => "NOT CONFIRMED",
+                    LayupStatus::Ok => "confirmed",
+                };
+                let kit = s.kit.as_ref().map_or_else(|| "no kit".to_string(), |k| format!("kit {k}"));
+                println!("{kit}: {} plies, {status}", s.plies);
+                for c in &s.changes {
+                    println!("  changed: {c}");
+                }
+                for l in layup::describe(&proj, s) {
+                    println!("{l}");
+                }
+                println!();
+            }
             Ok(0)
         }
         Cmd::Rolls { file } => {
@@ -302,20 +340,51 @@ fn run() -> Result<i32> {
         }
         Cmd::Export { project, out, extra } => {
             let proj = Project::load(&project)?;
-            let Some(r) = &proj.result else { bail!("{} has no saved nest: nest it in the app or with `plyroll nest`", project.display()) };
-            let f = proj.check_result(r);
-            if !f.fresh {
-                bail!("the saved nest is out of date ({}). Nest again before exporting.", f.reason.unwrap_or_default());
+            let mut nests = Vec::new();
+            for key in proj.cut_keys() {
+                let name = proj.material_name(&key);
+                // A single nest may be on a material that was changed since: it is out of date.
+                let on = if proj.multi() { format!(" on {name}") } else { String::new() };
+                let found = if proj.multi() { proj.results().find(|r| r.layout.material.name == name) } else { proj.result.as_ref() };
+                let Some(r) = found else { bail!("{} has no saved nest{on}: nest it in the app or with `plyroll nest`", project.display()) };
+                let f = proj.check_result(r);
+                if !f.fresh {
+                    bail!("the saved nest{on} is out of date ({}). Nest again before exporting.", f.reason.unwrap_or_default());
+                }
+                nests.push(r);
             }
-            let (meta, opts) = out_options(&project, &extra, Some(&proj.job), &r.layout.material, &result_key(&r.fingerprint, r.run.seed))?;
-            finish(&out, &r.plies, &r.layout, &r.warnings, &r.run, meta, &opts)
+            if nests.is_empty() {
+                bail!("{} has no plies with quantities", project.display());
+            }
+            let on: Vec<(&Material, String)> = nests.iter().map(|r| (&r.layout.material, result_key(&r.fingerprint, r.run.seed))).collect();
+            let metas = roll_metas(&project, &extra, Some(&proj), &on)?;
+            let mut opts = out_options(&extra, Some(&proj.job));
+            if extra.plybook.unwrap_or(proj.job.plybook) {
+                opts.plybook = Some(proj.plybook(&nests.iter().map(|r| BookNest::from(*r)).collect::<Vec<_>>())?);
+            }
+            let jobs: Vec<JobNest> = nests
+                .iter()
+                .zip(metas)
+                .map(|(r, meta)| JobNest { plies: &r.plies, layout: &r.layout, summary: &r.summary, run: &r.run, warnings: &r.warnings, meta })
+                .collect();
+            finish(&out, &jobs, &opts)
         }
         Cmd::Nest { job, time, seed, workers, early_stop, dump_instance, grouping, extra } => {
-            let (plies, material, warnings) = prepare(&job)?;
-            let saved = is_project(&job.job).then(|| Project::load(&job.job).ok().map(|p| p.job)).flatten();
+            let Prepared { nests, project } = prepare(&job)?;
+            let saved = project.as_ref().map(|p| p.job.clone());
+            let want_book = extra.plybook.unwrap_or(saved.as_ref().is_some_and(|j| j.plybook));
+            if want_book {
+                // Before the solver runs, not after.
+                match &project {
+                    Some(p) => p.layups_confirmed()?,
+                    None => bail!("a plybook needs a layup order, which a job CSV does not have. Make a project with `plyroll convert`, set the order in the app, then nest the project"),
+                }
+            }
+            // Also before: a wrong roll id must not cost a nest.
+            let on: Vec<(&Material, String)> = nests.iter().map(|n| (&n.material, String::new())).collect();
+            let metas = roll_metas(&job.job, &extra, project.as_ref(), &on)?;
             let time = time.or(saved.as_ref().map(|j| j.time_s)).unwrap_or(60);
             let grouping = grouping.map(Grouping::from).or(saved.as_ref().map(|j| j.grouping)).unwrap_or_default();
-            print_ply_table(&plies);
             let seed = seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs()));
             let opts = NestOptions {
                 time: Duration::from_secs(time),
@@ -324,63 +393,93 @@ fn run() -> Result<i32> {
                 early_stop,
                 ..NestOptions::default()
             };
-            if dump_instance {
-                let groups = plyroll_nest::build_groups(&plies, &material)?;
-                let units = plyroll_nest::build_units(&plies, &material, &groups);
-                let inst = plyroll_nest::build_instance(&plies, &material, &groups, &units, opts.nest_tol);
-                let p = job.out.join("solver_instance.json");
-                std::fs::write(&p, serde_json::to_string_pretty(&inst)?)?;
-                println!("wrote {}", p.display());
-            }
-            let total: u32 = plies.iter().flat_map(|p| p.variants.iter().map(|v| v.qty)).sum();
-            println!("\nnesting {total} plies on {} for up to {time} s ({} threads, seed {seed}); Ctrl-C stops and keeps the best layout", material.name, opts.workers);
-            if grouping == Grouping::ByKit {
-                let kits: Vec<String> = kits::kit_order(&plies).into_iter().map(|k| k.unwrap_or_else(|| "(no kit)".into())).collect();
-                println!("kit by kit, in this order along the roll: {}", kits.join(", "));
-            }
-            let cancel = Arc::new(AtomicBool::new(false));
-            let stopped = cancel.clone();
+            // Ctrl-C stops the nest that runs; the next material gets a flag of its own.
+            let current = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
             {
-                let c = cancel.clone();
+                let c = current.clone();
+                let next = if nests.len() > 1 { ", then goes on to the next material" } else { "" };
                 let _ = ctrlc::set_handler(move || {
-                    if c.swap(true, Ordering::SeqCst) {
+                    if c.lock().is_ok_and(|f| f.swap(true, Ordering::SeqCst)) {
                         std::process::exit(130);
                     }
-                    eprintln!("\nstopping, finishing with the best layout so far (Ctrl-C again to abort)");
+                    eprintln!("\nstopping, finishing with the best layout so far{next} (Ctrl-C again to abort)");
                 });
             }
-            let start = Instant::now();
-            let mut best = f64::INFINITY;
-            let mut printed = (f64::INFINITY, Duration::ZERO);
-            let mut section = usize::MAX;
-            let layout = nest_job(
-                &plies,
-                &material,
-                grouping,
-                &opts,
-                |p| {
-                    if let Some(s) = &p.section
-                        && s.index != section
-                    {
-                        section = s.index;
-                        best = f64::INFINITY;
-                        printed = (f64::INFINITY, Duration::ZERO);
-                        println!("  kit {} ({} of {})", s.kit.as_deref().unwrap_or("(no kit)"), s.index + 1, s.count);
-                    }
-                    best = best.min(p.length);
-                    // Print at most every 2 s, or on a >0.5% improvement.
-                    if best < printed.0 * 0.995 || (best < printed.0 && p.elapsed >= printed.1 + Duration::from_secs(2)) {
-                        printed = (best, p.elapsed);
-                        println!("  [{:>6.1} s {:<8}] length {:>9.1} mm   density {:>5.1}%", p.elapsed.as_secs_f64(), p.phase, best, p.density * 100.0);
-                    }
-                },
-                cancel,
-            )?;
-            let run = RunInfo { seed, solve_seconds: start.elapsed().as_secs_f64(), stopped: stopped.load(Ordering::SeqCst), edits: 0, kept: 0 };
-            let (meta, opts) = out_options(&job.job, &extra, saved.as_ref(), &material, "")?;
-            finish(&job.out, &plies, &layout, &warnings, &run, meta, &opts)
+            let mut done = Vec::new();
+            for (i, n) in nests.iter().enumerate() {
+                if nests.len() > 1 {
+                    println!("\n=== {} ({} of {}) ===", n.material.name, i + 1, nests.len());
+                }
+                print_ply_table(&n.plies);
+                if dump_instance {
+                    let groups = plyroll_nest::build_groups(&n.plies, &n.material)?;
+                    let units = plyroll_nest::build_units(&n.plies, &n.material, &groups);
+                    let inst = plyroll_nest::build_instance(&n.plies, &n.material, &groups, &units, opts.nest_tol);
+                    let p = job.out.join(if i == 0 { "solver_instance.json".to_string() } else { format!("solver_instance_{}.json", i + 1) });
+                    std::fs::write(&p, serde_json::to_string_pretty(&inst)?)?;
+                    println!("wrote {}", p.display());
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                if let Ok(mut c) = current.lock() {
+                    *c = cancel.clone();
+                }
+                let layout = solve(n, grouping, &opts, time, seed, cancel.clone())?;
+                let run = RunInfo { seed, solve_seconds: layout.1, stopped: cancel.load(Ordering::SeqCst), edits: 0, kept: 0 };
+                done.push((summarize(&n.plies, &layout.0), layout.0, run));
+            }
+            let mut opts = out_options(&extra, saved.as_ref());
+            // A nest that failed verification gets no plybook; `finish` reports it.
+            if want_book && let Some(p) = &project && done.iter().all(|(s, ..)| s.verification.ok) {
+                let book: Vec<BookNest> = nests.iter().zip(&done).map(|(n, (_, layout, _))| BookNest { plies: &n.plies, ply_ids: &n.ply_ids, layout }).collect();
+                opts.plybook = Some(p.plybook(&book)?);
+            }
+            let jobs: Vec<JobNest> = nests
+                .iter()
+                .zip(&done)
+                .zip(metas)
+                .map(|((n, (summary, layout, run)), meta)| JobNest { plies: &n.plies, layout, summary, run, warnings: &n.warnings, meta })
+                .collect();
+            finish(&job.out, &jobs, &opts)
         }
     }
+}
+
+/// Nests one material, printing progress; gives the layout and the seconds it took.
+fn solve(n: &On, grouping: Grouping, opts: &NestOptions, time: u64, seed: u64, cancel: Arc<AtomicBool>) -> Result<(Layout, f64)> {
+    let total: u32 = n.plies.iter().flat_map(|p| p.variants.iter().map(|v| v.qty)).sum();
+    println!("\nnesting {total} plies on {} for up to {time} s ({} threads, seed {seed}); Ctrl-C stops and keeps the best layout", n.material.name, opts.workers);
+    if grouping == Grouping::ByKit {
+        let kits: Vec<String> = kits::kit_order(&n.plies).into_iter().map(|k| k.unwrap_or_else(|| "(no kit)".into())).collect();
+        println!("kit by kit, in this order along the roll: {}", kits.join(", "));
+    }
+    let start = Instant::now();
+    let mut best = f64::INFINITY;
+    let mut printed = (f64::INFINITY, Duration::ZERO);
+    let mut section = usize::MAX;
+    let layout = nest_job(
+        &n.plies,
+        &n.material,
+        grouping,
+        opts,
+        |p| {
+            if let Some(s) = &p.section
+                && s.index != section
+            {
+                section = s.index;
+                best = f64::INFINITY;
+                printed = (f64::INFINITY, Duration::ZERO);
+                println!("  kit {} ({} of {})", s.kit.as_deref().unwrap_or("(no kit)"), s.index + 1, s.count);
+            }
+            best = best.min(p.length);
+            // Print at most every 2 s, or on a >0.5% improvement.
+            if best < printed.0 * 0.995 || (best < printed.0 && p.elapsed >= printed.1 + Duration::from_secs(2)) {
+                printed = (best, p.elapsed);
+                println!("  [{:>6.1} s {:<8}] length {:>9.1} mm   density {:>5.1}%", p.elapsed.as_secs_f64(), p.phase, best, p.density * 100.0);
+            }
+        },
+        cancel,
+    )?;
+    Ok((layout, start.elapsed().as_secs_f64()))
 }
 
 /// Material named on the command line, from the library.
@@ -394,12 +493,33 @@ fn library_material(job: &JobArgs, name: &str) -> Result<Material> {
     Ok(material)
 }
 
+/// The plies cut from one material.
+struct On {
+    plies: Vec<PlyShape>,
+    /// Project ply id of each entry in `plies` (zeros for a job CSV).
+    ply_ids: Vec<u64>,
+    material: Material,
+    warnings: Vec<String>,
+}
+
+/// A job ready to nest.
+struct Prepared {
+    /// One per material with plies to cut, in the project's order.
+    nests: Vec<On>,
+    /// The project it came from, with any `--auto-split` applied.
+    project: Option<Project>,
+}
+
 /// Loads job + material, writes the orientation preview.
-fn prepare(job: &JobArgs) -> Result<(Vec<PlyShape>, Material, Vec<String>)> {
+fn prepare(job: &JobArgs) -> Result<Prepared> {
+    let mut loaded = if is_project(&job.job) { Some(Project::load(&job.job)?) } else { None };
+    if job.material.is_some() && let Some(proj) = loaded.as_ref().filter(|p| p.multi()) {
+        let names: Vec<&str> = proj.slots().iter().map(|s| s.material.name.as_str()).collect();
+        bail!("project {} has several materials ({}), so -m cannot replace them. Leave it out to nest each on its own, or change them in the app", job.job.display(), names.join(", "));
+    }
     let chosen = job.material.as_deref().map(|n| library_material(job, n)).transpose()?;
-    let (plies, material, warnings) = if is_project(&job.job) {
-        // A project brings its own material and number of sets.
-        let mut proj = Project::load(&job.job)?;
+    let ready = if let Some(mut proj) = loaded.take() {
+        // A project brings its own materials and number of sets.
         if job.auto_split {
             let n = proj.auto_split(chosen.as_ref())?;
             if n > 0 {
@@ -409,14 +529,24 @@ fn prepare(job: &JobArgs) -> Result<(Vec<PlyShape>, Material, Vec<String>)> {
         if chosen.is_none() && proj.job.material.is_none() {
             bail!("project {} has no material yet: pick one in the app, or pass -m <name>", job.job.display());
         }
-        let input = proj.nest_input(chosen.as_ref()).map_err(|e| {
+        let explain = |e: anyhow::Error| {
             let msg = format!("project {}: {e:#}", job.job.display());
             if !job.auto_split && msg.contains("wider than the roll") { anyhow::anyhow!("{msg}\nor pass --auto-split") } else { anyhow::anyhow!(msg) }
-        })?;
+        };
+        let inputs = if proj.multi() {
+            let keys = proj.cut_keys();
+            if keys.is_empty() {
+                bail!("project {}: no plies with quantities in the project", job.job.display());
+            }
+            keys.iter().map(|k| proj.nest_input_on(proj.material_name(k))).collect::<Result<Vec<_>>>().map_err(explain)?
+        } else {
+            vec![proj.nest_input(chosen.as_ref()).map_err(explain)?]
+        };
         if proj.job.sets > 1 {
             println!("{} sets: every quantity is multiplied by {}", proj.job.sets, proj.job.sets);
         }
-        (input.plies, input.material, input.warnings)
+        let nests = inputs.into_iter().map(|i| On { plies: i.plies, ply_ids: i.ply_ids, material: i.material, warnings: i.warnings }).collect();
+        Prepared { nests, project: Some(proj) }
     } else {
         let Some(material) = chosen else { bail!("--material is required for a job CSV") };
         let rows = read_job_csv(&job.job)?;
@@ -428,19 +558,20 @@ fn prepare(job: &JobArgs) -> Result<(Vec<PlyShape>, Material, Vec<String>)> {
             }
         }
         let ids = vec![0; loaded.plies.len()];
-        let (plies, _) = plyroll_core::split::expand(&loaded.plies, &ids, &material)?;
+        let (plies, ply_ids) = plyroll_core::split::expand(&loaded.plies, &ids, &material)?;
         let wide = plyroll_core::split::too_wide(&plies, &material);
         if !wide.is_empty() {
             bail!("wider than the roll ({:.0} mm usable); pass --auto-split to split them:\n  {}", material.usable_width(), wide.join("\n  "));
         }
-        (plies, material, loaded.warnings)
+        Prepared { nests: vec![On { plies, ply_ids, material, warnings: loaded.warnings }], project: None }
     };
-    for w in &warnings {
+    for w in ready.nests.iter().flat_map(|n| &n.warnings) {
         eprintln!("warning: {w}");
     }
     std::fs::create_dir_all(&job.out).with_context(|| format!("cannot create {}", job.out.display()))?;
-    export::write_orientation_preview(&job.out.join("orientation.svg"), &plies)?;
-    Ok((plies, material, warnings))
+    let all: Vec<PlyShape> = ready.nests.iter().flat_map(|n| n.plies.iter().cloned()).collect();
+    export::write_orientation_preview(&job.out.join("orientation.svg"), &all)?;
+    Ok(ready)
 }
 
 fn is_project(p: &Path) -> bool {
@@ -471,51 +602,94 @@ fn print_ply_table(plies: &[PlyShape]) {
     }
 }
 
-/// Report details and optional outputs from the command line and the project.
-/// `key` identifies a saved nest (empty for a new one), so a booking of it on
-/// the roll is not counted twice.
-fn out_options(job: &Path, extra: &OutArgs, saved: Option<&project::JobSettings>, material: &Material, key: &str) -> Result<(ReportMeta, OutputOptions)> {
-    let name = job.file_stem().map_or_else(|| "job".to_string(), |s| s.to_string_lossy().into_owned());
-    let templates = extra.templates.or(saved.and_then(|j| j.templates));
-    let ply_drawings = ply_drawings(extra, saved);
-    let explicit = extra.roll.is_some();
-    let Some(id) = extra.roll.clone().or(saved.and_then(|j| j.roll.clone())) else {
-        return Ok((ReportMeta::new(name), OutputOptions { templates, ply_drawings }));
-    };
-    let path = extra.rolls.clone().unwrap_or_else(|| job.parent().unwrap_or(Path::new(".")).join("rolls.toml"));
-    // A roll the project picked but this machine has no inventory for is only a warning.
-    let soft = |e: anyhow::Error| -> Result<(ReportMeta, OutputOptions)> {
-        if explicit {
-            return Err(e);
-        }
-        eprintln!("warning: {e:#}; the report has no roll");
-        Ok((ReportMeta::new(name.clone()), OutputOptions { templates, ply_drawings }))
-    };
-    let rolls = match load_rolls(&path) {
-        Ok(r) => r,
-        Err(e) => return soft(e.context(format!("roll '{id}' needs the inventory"))),
-    };
-    let Some(roll) = rolls.iter().find(|r| r.id.eq_ignore_ascii_case(&id)) else {
-        return soft(anyhow::anyhow!("roll '{id}' is not in {}", path.display()));
-    };
-    if !roll.material.eq_ignore_ascii_case(&material.name) {
-        return soft(anyhow::anyhow!("roll '{}' is {}, but the job is nested on {}", roll.id, roll.material, material.name));
-    }
-    let today = today_utc();
-    let info = RollInfo::of(roll, key, &today);
-    if roll.expired(&today) {
-        eprintln!("warning: roll '{}' expired on {}", roll.id, roll.expires.as_deref().unwrap_or_default());
-    }
-    Ok((ReportMeta::new(name).with_roll(Some(info)), OutputOptions { templates, ply_drawings }))
+/// Optional outputs from the command line and the project (the plybook is added later).
+fn out_options(extra: &OutArgs, saved: Option<&project::JobSettings>) -> OutputOptions {
+    OutputOptions { templates: extra.templates.or(saved.and_then(|j| j.templates)), ply_drawings: ply_drawings(extra, saved), plybook: None }
 }
 
-fn finish(out: &Path, plies: &[PlyShape], layout: &plyroll_core::model::Layout, warnings: &[String], run: &RunInfo, meta: ReportMeta, opts: &OutputOptions) -> Result<i32> {
-    let m = &layout.material;
-    let sum = summarize(plies, layout);
-    std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
-    let written = write_outputs(out, plies, layout, &sum, run, warnings, &meta, opts)?;
-    let report = &sum.verification;
+/// Report details for each nest: its material, and the key that identifies a
+/// saved nest (empty for a new one), so a booking of it on the roll is not
+/// counted twice. Rolls given on the command line go to their own material.
+fn roll_metas(job: &Path, extra: &OutArgs, proj: Option<&Project>, nests: &[(&Material, String)]) -> Result<Vec<ReportMeta>> {
+    let name = job.file_stem().map_or_else(|| "job".to_string(), |s| s.to_string_lossy().into_owned());
+    // One date for all, so the reports and the plybook can be matched.
+    let base = ReportMeta::new(name);
+    let path = extra.rolls.clone().unwrap_or_else(|| job.parent().unwrap_or(Path::new(".")).join("rolls.toml"));
+    let mut given: Vec<Option<RollInfo>> = vec![None; nests.len()];
+    let info = |id: &str, at: Option<usize>| -> Result<(usize, RollInfo)> {
+        let rolls = load_rolls(&path).with_context(|| format!("roll '{id}' needs the inventory"))?;
+        let Some(roll) = rolls.iter().find(|r| r.id.eq_ignore_ascii_case(id)) else { bail!("roll '{id}' is not in {}", path.display()) };
+        let fits = |i: &usize| roll.material.eq_ignore_ascii_case(&nests[*i].0.name);
+        let Some(i) = at.map_or_else(|| (0..nests.len()).find(fits), |i| Some(i).filter(fits)) else {
+            let names: Vec<&str> = at.map_or_else(|| nests.iter().map(|n| n.0.name.as_str()).collect(), |i| vec![nests[i].0.name.as_str()]);
+            bail!("roll '{}' is {}, but the job is nested on {}", roll.id, roll.material, names.join(" and "));
+        };
+        Ok((i, RollInfo::of(roll, &nests[i].1, &today_utc())))
+    };
+    for id in &extra.roll {
+        let (i, r) = info(id, None)?;
+        if let Some(old) = given[i].as_ref().filter(|o| o.id != r.id) {
+            bail!("rolls '{}' and '{}' are both {}; a material is cut from one roll", old.id, r.id, nests[i].0.name);
+        }
+        given[i] = Some(r);
+    }
+    for (i, g) in given.iter_mut().enumerate().filter(|(_, g)| g.is_none()) {
+        // With -m the project's first material goes by another name.
+        let slot = proj.and_then(|p| if p.multi() { p.slot(&nests[i].0.name) } else { p.slots().into_iter().next() });
+        let saved = slot.and_then(|s| s.roll.map(str::to_string)).or_else(|| proj.filter(|p| !p.multi()).and_then(|p| p.job.roll.clone()));
+        let Some(id) = saved else { continue };
+        match info(&id, Some(i)) {
+            Ok((_, r)) => *g = Some(r),
+            // A roll the project picked but this machine has no inventory for is only a warning.
+            Err(e) => eprintln!("warning: {e:#}; the report has no roll"),
+        }
+    }
+    for r in given.iter().flatten().filter(|r| r.expired) {
+        eprintln!("warning: roll '{}' expired on {}", r.id, r.expires.as_deref().unwrap_or_default());
+    }
+    Ok(given.into_iter().map(|r| base.clone().with_roll(r)).collect())
+}
 
+/// Writes the files and prints the numbers of every nest.
+fn finish(out: &Path, nests: &[JobNest], opts: &OutputOptions) -> Result<i32> {
+    std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
+    let written = write_job(out, nests, opts)?;
+    let mut failed = false;
+    for n in nests {
+        if nests.len() > 1 {
+            println!("\n=== {} ===", n.layout.material.name);
+        }
+        failed |= !print_nest(n);
+    }
+    if failed {
+        let places: Vec<String> = written.iter().filter(|f| f.ends_with("layout.svg")).map(|f| f.display().to_string()).collect();
+        let whole = if nests.len() > 1 { "No cut files are written for any material. " } else { "" };
+        println!("\n{whole}See {} and the report.json next to it for diagnosis", places.join(", "));
+        return Ok(2);
+    }
+    // Ply drawings folders as one entry, not a name per ply.
+    let mut names: Vec<String> = Vec::new();
+    let mut drawn: Vec<(String, usize)> = Vec::new();
+    for f in &written {
+        let rel = f.strip_prefix(out).unwrap_or(f);
+        match rel.parent().filter(|p| p.ends_with(plyroll_core::drawings::FOLDER)) {
+            None => names.push(rel.display().to_string()),
+            Some(p) => match drawn.iter_mut().find(|d| *d.0 == *p.display().to_string()) {
+                Some(d) => d.1 += 1,
+                None => drawn.push((p.display().to_string(), 1)),
+            },
+        }
+    }
+    names.extend(drawn.into_iter().map(|(f, n)| format!("{f}/ ({n} drawings)")));
+    println!("\nwrote {}/{{{}}}", out.display(), names.join(", "));
+    Ok(0)
+}
+
+/// Prints one nest's numbers; false when it failed verification.
+fn print_nest(n: &JobNest) -> bool {
+    let JobNest { layout, summary: sum, meta, .. } = n;
+    let m = &layout.material;
+    let report = &sum.verification;
     println!("\nused length   {:.1} mm  ({:.3} m² of roll)", layout.used_length, sum.roll_area_m2);
     println!("utilisation   {:.1}% of roll, {:.1}% of usable area", 100.0 * sum.utilization_of_roll, 100.0 * sum.utilization_of_usable_area);
     if let Some(c) = sum.material_cost {
@@ -531,8 +705,7 @@ fn finish(out: &Path, plies: &[PlyShape], layout: &plyroll_core::model::Layout, 
         for i in &report.issues {
             eprintln!("  - {i}");
         }
-        println!("wrote {} and {} for diagnosis", out.join("layout.svg").display(), out.join("report.json").display());
-        return Ok(2);
+        return false;
     }
     println!("verification  passed");
     if let Some(r) = &meta.roll {
@@ -546,24 +719,45 @@ fn finish(out: &Path, plies: &[PlyShape], layout: &plyroll_core::model::Layout, 
     for s in &layout.sections {
         println!("  kit {:<12} {:>9.1} .. {:>9.1} mm", s.kit.as_deref().unwrap_or("(no kit)"), s.start, s.end);
     }
-    // The ply drawings folder as one entry, not a name per ply.
-    let folder = out.join(plyroll_core::drawings::FOLDER);
-    let mut names: Vec<String> = written.iter().filter(|p| !p.starts_with(&folder)).filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
-    let drawn = written.iter().filter(|p| p.starts_with(&folder)).count();
-    if drawn > 0 {
-        names.push(format!("{}/ ({drawn} drawings)", plyroll_core::drawings::FOLDER));
+    true
+}
+
+/// Lists the faces of a STEP model by part, and whether each lies flat.
+fn inspect_step(f: &std::path::Path) -> bool {
+    let v = match plyroll_core::step::Model::load(f) {
+        Ok(m) => m.view(),
+        Err(e) => {
+            println!("  error: {e:#}");
+            return false;
+        }
+    };
+    for (b, name) in v.bodies.iter().enumerate() {
+        println!("  {name}");
+        for (i, x) in v.faces.iter().enumerate().filter(|x| x.1.body == b) {
+            match x.area {
+                Some(a) => println!("    face {:<5} {:<14} area {a:>10.1} mm²", i + 1, x.kind),
+                None => println!("    face {:<5} cannot be a ply: {}", i + 1, x.reason.as_deref().unwrap_or("unreadable")),
+            }
+        }
     }
-    println!("\nwrote {}/{{{}}}", out.display(), names.join(", "));
-    Ok(0)
+    for w in &v.warnings {
+        println!("  warning: {w}");
+    }
+    println!("  Pick the faces of each ply in the app's 3D view.");
+    true
 }
 
 fn inspect(files: &[PathBuf], opts: &ImportOptions) -> Result<i32> {
     if files.is_empty() {
-        bail!("give one or more DXF files");
+        bail!("give one or more DXF or STEP files");
     }
     let mut failed = false;
     for f in files {
         println!("{}", f.display());
+        if plyroll_core::step::is_step(f) {
+            failed |= !inspect_step(f);
+            continue;
+        }
         match import_dxf(f, opts) {
             Ok(res) => {
                 for s in &res.shapes {

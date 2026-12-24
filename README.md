@@ -5,7 +5,7 @@ Every ply keeps its fibre direction (UD) or warp direction (twill); plies are ne
 
 Status: **version 1.0.** A desktop app and a command-line tool: orientation editor, material library and roll
 inventory, nesting (mixed or kit by kit, with plies inside holes and splits for plies wider than the roll), editing a
-nest by hand, cut files, reports, labels, 1:1 templates and ply drawings. See [docs/PLAN.md](docs/PLAN.md) for the plan.
+nest by hand, cut files, reports, labels, 1:1 templates, ply drawings, layup order and a PDF plybook. See [docs/PLAN.md](docs/PLAN.md) for the plan.
 Nesting is done by [sparrow](https://github.com/JeroenGar/sparrow) on top of
 [jagua-rs](https://github.com/JeroenGar/jagua-rs).
 
@@ -75,7 +75,8 @@ cd app && npm run tauri dev
 
 How to use it:
 
-1. **Import DXF…** (or drop files on the window). Every outline becomes a ply.
+1. **Import…** DXF drawings or STEP models (or drop them on the window). Every DXF outline becomes a ply; on a STEP
+   model you pick the faces, see [STEP models](#step-models).
    A line on a `FIBRE*` / `0DEG*` layer sets its 0° automatically.
 2. Set 0° on each ply in the large view:
    - **click an edge** that runs along 0°;
@@ -99,6 +100,7 @@ How to use it:
    Angles that fit can be split too (click the width, then **+** or **Add line**), for example a large ring whose
    halves nest better than the whole.
 6. Switch to **Nest** (⌘2; ⌘1 goes back to the plies).
+7. Put the plies in the order they are laid in **Layup** (⌘3), if you want a plybook. See [Layup order](#layup-order).
 
 Nesting:
 
@@ -150,12 +152,31 @@ Or nest the saved project from the command line. It uses the project's material,
 
 `plyroll export my-job.plyroll -o out/my-job` writes the files of the nest saved in the project without nesting again
 (refused if it is out of date). Both commands take `--templates a4|a3|letter|roll:<mm>`,
-`--ply-drawings as-cut|as-drawn|off`, `--ply-drawing-files per-ply|one-file` and `--roll <id>` (with
+`--ply-drawings as-cut|as-drawn|off`, `--ply-drawing-files per-ply|one-file`, `--plybook [true|false]` and `--roll <id>` (with
 `--rolls <file>`, default `rolls.toml` next to the job), and default to the project's choices. Splits saved in the
 project are used; `--auto-split` also splits the angles that are still too wide (for a job CSV it is the only way to
 split).
 
-**Reload DXFs** re-reads every file. 0° references are kept, and parts whose outline changed are flagged for a check.
+### Several materials
+
+A project can use several materials, for example UD with a twill cover ply.
+
+- In the Nest view, choose one under **Add another material…**. Then set the material of each angle in the ply angle
+  table; **All angles from** sets them all at once.
+- Every material gets its own nest, roll and hand edits. **Nest all that need it** runs them one after another, each
+  for the full time.
+- The layup order covers all materials. A ply that moves to another material keeps its place, and the order goes back
+  to *check order*.
+- Export needs an up-to-date nest for every material that has plies. It writes a folder per material, one `plybook.pdf` for all of
+  them, and `materials.csv`, which lists the folders. If one nest fails its check, no cut files are written.
+- Cut numbers start again for each material, so the plybook prints the material next to each number.
+
+`plyroll nest` and `plyroll export` do the same. Repeat `--roll <id>` to pick a roll for each material; `-m` does not
+work on these projects. PlyRoll 1.0.0 cannot open them.
+
+### Import settings
+
+**Reload files** re-reads every DXF and STEP file. 0° references are kept, and parts whose outline changed are flagged for a check.
 **Import settings…** sets the units (from each file's `$INSUNITS`, or forced to mm / cm / m / inch for every file) and
 the join and gap tolerances, the same as `--units`, `--join-tol` and `--gap-tol` in the CLI. It lists each DXF with the
 units it declares. Applying re-reads every DXF in place. A ply whose outline only changed scale keeps its confirmed 0°;
@@ -163,6 +184,33 @@ any other change is flagged. Undo goes back. Tolerances are in mm after scaling,
 tolerance. The inspector shows each ply's size in mm, so a wrong unit is easy to spot.
 `plyroll convert job.csv` turns an existing job CSV into a project. `npm run dev` (in `app/`) runs the UI in a
 browser with demo data, for UI work without the desktop shell.
+
+### STEP models
+
+A STEP file opens in the **3D** view (⌘4).
+
+1. Click a face. ⇧-click adds a face, double-click adds all faces that go on smoothly.
+2. Check the flat outline. The arrow shows which side of the ply is up on the cutter; **Turn over** changes it.
+3. **Add ply**, then set its 0° and angles in **Plies**. Drawing X is the model's X axis (Y where X points out of the face).
+
+Lines on the model show the 0° of each ply. **Reload files** finds the same faces again after a change in CAD. If a face
+changed, the ply keeps its old outline and is flagged: pick the new faces and **Use for** that ply.
+
+Works for faces that are flat or bend one way, alone or joined over an edge. The picked surface itself is laid flat, so on
+a bend pick the side the ply lies on. `plyroll inspect part.step` lists the faces.
+
+### Layup order
+
+Each kit has its own order, for one set. Ply 1 goes on the tool first.
+
+- Drag rows, or select them (⇧-click a range, ⌘-click adds) and use **Up / Down** or ⌥↑ / ⌥↓.
+- **Add instruction** puts a line between plies for work that is not cut from the roll, such as a debulk or a core.
+- A ply can have a note, and a kit can have notes that are printed at the top of its sheet.
+- **Confirm order** when it is right. If plies are added or removed later, the order goes back to *check order* and
+  shows what changed.
+
+Changing the order does not make a nest out of date. Turn on **plybook.pdf** in the Layup or Nest view to export the
+plybook with the cut files. It needs a confirmed order for every kit. `plyroll layup my-job.plyroll` lists the orders.
 
 ## Job file (CSV)
 
@@ -205,7 +253,7 @@ cost_per_m2 = 45.0     # optional
 ```
 
 By default the file `materials.toml` next to the job CSV is used; `--materials` overrides it.
-For a CSV job `-m` is required. For a `.plyroll` project it is optional once a material is picked in the app (`-m` then overrides it).
+For a CSV job `-m` is required. For a `.plyroll` project it is optional once a material is picked in the app (`-m` then overrides it, unless the project has several).
 
 The desktop app keeps its library in the same format, at
 `~/Library/Application Support/org.plyroll.desktop/materials.toml` on macOS. Pass it to the CLI with `--materials`.
@@ -241,6 +289,7 @@ is booked. Renaming a material in the app renames it on its rolls too.
 | `labels.csv` | one row per cut ply for label printers: cut number, label text, shape, angle, copy *n of m*, kit, material, job, position, roll, batch |
 | `templates.pdf` | only when asked for: the layout at true size, tiled over A4 / A3 / Letter sheets or plotter-roll pages (see below) |
 | `ply-drawings/` or `ply-drawings.dxf` | only when asked for: every ply at every angle, a file each or all in one (see below) |
+| `plybook.pdf` | only when asked for: layup sheets and a drawing of every ply in layup order (see below) |
 | `report.json` | length, utilisation, cost, verification result, full layout |
 | `orientation.svg` | 0° axes and fibre directions before nesting |
 
@@ -268,12 +317,17 @@ as it comes off the roll. *As drawn* keeps the ply as in the CAD drawing, with t
 drawing mirrored on import is shown as CAD shows it. A split ply comes as its pieces. A file per ply goes in `ply-drawings/` as `<ply>_<angle>.dxf`;
 one file puts them all in rows in `ply-drawings.dxf`.
 
+**plybook.pdf** is for laying up. Each kit gets a sheet per set, with a tick box, the cut number, the position on the
+roll, the material (when there are several) and the note of every ply, and then a drawing of each ply in layup order. The drawings show 0° left to right and
+the ply from the face that is up on the cutter. They do not show where the ply goes on the tool. Every cut ply is in
+the plybook exactly once, or it is not written.
+
 Kit by kit, the report's layout shows a divider and the kit name where each kit starts, the checklist headings give
 each kit's stretch of roll, and `report.json` lists the sections.
 
 The cut number is the same everywhere: the `order` column of `plies.csv`, `cut_no` in `labels.csv`, and the numbers on
-the report's layout and checklist. The checklist groups plies by kit, in the project's order (shape, then angle); there
-is no separate layup sequence yet.
+the report's layout and checklist. The checklist groups plies by kit, in the project's order (shape, then angle), for
+picking. The layup order is in `plybook.pdf`.
 
 ## Importer
 
@@ -285,10 +339,15 @@ are ignored.
 
 ## Known limits
 
+- Faces of a STEP model that curve in two directions cannot be used: there is no draping yet. Plies further up a thick
+  laminate need a slightly different length round a bend, which is not worked out. Mesh files (STL) are not read.
 - Re-nesting around locked plies only fills the roll after the last locked ply, not the space between or beside them:
   that needs fixed obstacles in the solver, which sparrow does not support yet. It works on Mixed layouts only, and
   only in the app (the CLI always nests everything). There is no warm start either.
 - Templates are of the whole layout; single plies only come as DXF ply drawings, not as printable pages.
+- A job CSV has one material. For several, convert it to a project.
+- PDFs use the standard fonts: letters outside Western European print as `?`. In the plybook, symbols such as ≥ and →
+  are written as `>=` and `->`.
 - Split lines run across the whole ply: no stepped or staggered splices, and no splice marks on the pieces.
 - Filling holes is a quick pass before the solver: plies are placed one after another on a grid, and a few orders are
   tried. It can miss tight fits that a person would find. Moving a ply by hand leaves the plies in its holes where they are.

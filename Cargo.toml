@@ -27,6 +27,9 @@ csv = "1"
 toml = "0.9"
 pdf-writer = "0.15"
 miniz_oxide = "0.8"
+# STEP reader; experimental API, so an exact version. Only `plyroll-core::step` uses it.
+step-io = "=0.4.0"
+spade = "2.15"
 jagua-rs = { version = "=2.0.0", features = ["spp"] }
 # sparrow is not published on crates.io; pin an exact commit.
 sparrow = { git = "https://github.com/JeroenGar/sparrow", rev = "b8ef03312b7a195895f6c5332c6674dd78420ede" }
@@ -39,6 +42,10 @@ ctrlc = "3"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
 
 # Optimise the solver even in debug builds; it is unusably slow otherwise.
 [profile.dev.package."*"]

@@ -5,6 +5,7 @@
 use crate::export;
 use crate::geom::{BBox, FlattenMode};
 use crate::model::{Layout, PlyShape};
+use crate::plybook::PrintNest;
 use crate::rolls::RollInfo;
 use crate::template::Paper;
 use crate::verify::{VerifyReport, verify};
@@ -86,6 +87,18 @@ pub struct OutputOptions {
     pub templates: Option<Paper>,
     /// Write a DXF drawing of every ply at every angle.
     pub ply_drawings: Option<crate::drawings::PlyDrawings>,
+    /// Write plybook.pdf from these layup orders (`Project::plybook`).
+    pub plybook: Option<crate::layup::Plybook>,
+}
+
+/// One material's nest, ready to export.
+pub struct JobNest<'a> {
+    pub plies: &'a [PlyShape],
+    pub layout: &'a Layout,
+    pub summary: &'a Summary,
+    pub run: &'a RunInfo,
+    pub warnings: &'a [String],
+    pub meta: ReportMeta,
 }
 
 /// Today as "2026-11-21" (UTC).
@@ -184,9 +197,9 @@ impl KitGroup {
     }
 }
 
-/// Plies grouped by kit, for picking. The model has no layup sequence, so kits
-/// and rows follow the project's order (shape, then angle); plies without a
-/// kit come last.
+/// Plies grouped by kit, for picking. Kits and rows follow the project's order
+/// (shape, then angle), not the layup order, which is in the plybook; plies
+/// without a kit come last.
 pub fn checklist(plies: &[PlyShape], layout: &Layout) -> Vec<KitGroup> {
     let mut rows: Vec<((usize, usize), ChecklistRow)> = Vec::new();
     for c in cut_plies(plies, layout) {
@@ -241,10 +254,9 @@ pub fn write_label_csv(path: &Path, plies: &[PlyShape], layout: &Layout, meta: &
 }
 
 /// Writes report.json and layout.svg always; layout.dxf, plies.csv,
-/// report.pdf, labels.csv and (when asked for) templates.pdf and the ply
-/// drawings only when
-/// verification passed, removing any of them left from an earlier export.
-/// Returns the files written.
+/// report.pdf, labels.csv and (when asked for) templates.pdf, the ply
+/// drawings and plybook.pdf only when verification passed, removing any of
+/// them left from an earlier export. Returns the files written.
 #[allow(clippy::too_many_arguments)]
 pub fn write_outputs(
     dir: &Path,
@@ -255,6 +267,25 @@ pub fn write_outputs(
     warnings: &[String],
     meta: &ReportMeta,
     opts: &OutputOptions,
+) -> Result<Vec<PathBuf>> {
+    write_files(dir, plies, layout, summary, run, warnings, meta, opts, true)
+}
+
+/// The files only written when verification passed.
+const CUT_FILES: [&str; 7] = ["layout.dxf", "plies.csv", "report.pdf", "labels.csv", "templates.pdf", crate::drawings::ONE_FILE, crate::plybook::FILE];
+
+/// `write_outputs`; without `cut` only report.json and layout.svg.
+#[allow(clippy::too_many_arguments)]
+fn write_files(
+    dir: &Path,
+    plies: &[PlyShape],
+    layout: &Layout,
+    summary: &Summary,
+    run: &RunInfo,
+    warnings: &[String],
+    meta: &ReportMeta,
+    opts: &OutputOptions,
+    cut: bool,
 ) -> Result<Vec<PathBuf>> {
     if let Some(p) = &opts.templates {
         p.validate()?;
@@ -290,7 +321,7 @@ pub fn write_outputs(
     let svg = dir.join("layout.svg");
     export::write_svg(&svg, plies, layout, &title)?;
     written.push(svg);
-    if summary.verification.ok {
+    if cut && summary.verification.ok {
         let dxf = dir.join("layout.dxf");
         export::write_dxf(&dxf, plies, layout)?;
         written.push(dxf);
@@ -313,6 +344,11 @@ pub fn write_outputs(
         if let Some(d) = &opts.ply_drawings {
             written.extend(crate::drawings::write(dir, plies, d)?);
         }
+        if let Some(book) = &opts.plybook {
+            let f = dir.join(crate::plybook::FILE);
+            std::fs::write(&f, crate::plybook::plybook_pdf(book, &[PrintNest { plies, layout, run, meta }])).with_context(|| format!("cannot write {}", f.display()))?;
+            written.push(f);
+        }
     }
     // A file from an earlier export that was not written this time would
     // describe another layout: remove it, so a folder never mixes two nests.
@@ -321,23 +357,135 @@ pub fn write_outputs(
         crate::drawings::clear(&folder)?;
         let _ = std::fs::remove_dir(&folder); // only goes when empty
     }
-    for name in ["layout.dxf", "plies.csv", "report.pdf", "labels.csv", "templates.pdf", crate::drawings::ONE_FILE] {
+    for name in CUT_FILES {
         let f = dir.join(name);
         if !written.contains(&f) {
-            match std::fs::remove_file(&f) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(e).with_context(|| format!("cannot remove the old {}", f.display()));
-                }
-                _ => {}
-            }
+            remove_old(&f)?;
         }
     }
     Ok(written)
 }
 
+/// Lists the folders of an export of several materials.
+pub const INDEX: &str = "materials.csv";
+const INDEX_HEAD: [&str; 7] = ["folder", "material", "plies", "used_length_mm", "roll", "batch", "verified"];
+
+/// Writes a whole job. One nest: `write_outputs` into `dir`. Several (one per
+/// material): the same files in a folder per material, and at the top
+/// plybook.pdf, which spans them, and materials.csv, which lists the folders.
+/// If any nest failed verification, no material gets cut files: a job cut in
+/// part, or a plybook without all its plies, is worse than none.
+///
+/// Files of an earlier export into `dir` that this one does not write are
+/// removed, also when the job had other materials then. Only files PlyRoll
+/// writes are touched, in `dir` and in folders materials.csv lists.
+pub fn write_job(dir: &Path, nests: &[JobNest], opts: &OutputOptions) -> Result<Vec<PathBuf>> {
+    let before = listed_folders(dir);
+    if let [n] = nests {
+        let written = write_outputs(dir, n.plies, n.layout, n.summary, n.run, n.warnings, &n.meta, opts)?;
+        for f in &before {
+            clear_outputs(&dir.join(f), true)?;
+        }
+        remove_old(&dir.join(INDEX))?;
+        return Ok(written);
+    }
+    anyhow::ensure!(!nests.is_empty(), "nothing to export");
+    if let Some(p) = &opts.templates {
+        p.validate()?;
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let ok = nests.iter().all(|n| n.summary.verification.ok);
+    let names: Vec<&str> = nests.iter().map(|n| n.layout.material.name.as_str()).collect();
+    let folders = material_folders(&names);
+    let index = dir.join(INDEX);
+    let mut w = csv::Writer::from_path(&index).with_context(|| format!("cannot write {}", index.display()))?;
+    w.write_record(INDEX_HEAD)?;
+    for (n, f) in nests.iter().zip(&folders) {
+        let (roll, batch) = n.meta.roll.as_ref().map_or(("", ""), |r| (r.id.as_str(), r.batch.as_str()));
+        let used = format!("{:.1}", n.layout.used_length);
+        let plies = n.layout.placements.len().to_string();
+        w.write_record([f.as_str(), n.layout.material.name.as_str(), &plies, &used, roll, batch, if n.summary.verification.ok { "yes" } else { "no" }])?;
+    }
+    w.flush()?;
+    let mut written = vec![index];
+    clear_outputs(dir, false)?;
+    for f in before.iter().filter(|f| !folders.iter().any(|x| x.eq_ignore_ascii_case(f))) {
+        clear_outputs(&dir.join(f), true)?;
+    }
+    for (n, f) in nests.iter().zip(&folders) {
+        let o = OutputOptions { templates: opts.templates, ply_drawings: opts.ply_drawings, plybook: None };
+        written.extend(write_files(&dir.join(f), n.plies, n.layout, n.summary, n.run, n.warnings, &n.meta, &o, ok)?);
+    }
+    if ok && let Some(book) = &opts.plybook {
+        let f = dir.join(crate::plybook::FILE);
+        let print: Vec<PrintNest> = nests.iter().map(|n| PrintNest { plies: n.plies, layout: n.layout, run: n.run, meta: &n.meta }).collect();
+        std::fs::write(&f, crate::plybook::plybook_pdf(book, &print)).with_context(|| format!("cannot write {}", f.display()))?;
+        written.push(f);
+    }
+    Ok(written)
+}
+
+/// A folder name for each material: safe in file names and unique.
+pub fn material_folders(names: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        // No leading or trailing dots: "..", hidden folders, Windows.
+        let safe = crate::drawings::file_safe(n);
+        let base = match safe.trim_matches('.') {
+            "" => "material",
+            s => s,
+        };
+        let mut name = base.to_string();
+        let mut k = 2;
+        while name.eq_ignore_ascii_case(crate::drawings::FOLDER) || out.iter().any(|o| o.to_lowercase() == name.to_lowercase()) {
+            name = format!("{base}_{k}");
+            k += 1;
+        }
+        out.push(name);
+    }
+    out
+}
+
+/// The folders an earlier export of several materials wrote in `dir`. Only
+/// plain names PlyRoll could have made count, never a path out of `dir`.
+fn listed_folders(dir: &Path) -> Vec<String> {
+    let Ok(mut r) = csv::Reader::from_path(dir.join(INDEX)) else { return Vec::new() };
+    if !r.headers().is_ok_and(|h| h.iter().eq(INDEX_HEAD)) {
+        return Vec::new();
+    }
+    r.records().flatten().filter_map(|x| x.get(0).map(str::to_string)).filter(|f| material_folders(&[f]) == [f.as_str()]).collect()
+}
+
+/// Removes the files PlyRoll writes for one nest, and with `folder` also the
+/// folder itself when nothing else is in it.
+fn clear_outputs(dir: &Path, folder: bool) -> Result<()> {
+    let drawings = dir.join(crate::drawings::FOLDER);
+    crate::drawings::clear(&drawings)?;
+    let _ = std::fs::remove_dir(&drawings); // only goes when empty
+    for name in ["report.json", "layout.svg"].iter().chain(&CUT_FILES) {
+        remove_old(&dir.join(name))?;
+    }
+    if folder {
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(())
+}
+
+fn remove_old(f: &Path) -> Result<()> {
+    match std::fs::remove_file(f) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("cannot remove the old {}", f.display())),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::civil_from_days;
+    use super::{civil_from_days, material_folders};
+
+    #[test]
+    fn folder_names() {
+        assert_eq!(material_folders(&["UD-T700 150g/m²", "ud-t700 150g m²", "..", "ply-drawings"]), ["UD-T700_150g_m²", "ud-t700_150g_m²_2", "material", "ply-drawings_2"]);
+    }
 
     #[test]
     fn dates() {

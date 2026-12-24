@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { createBackend, type Backend } from "./lib/backend";
-  import type { AppView, Edit, ImportReport, ImportSettings, JobSettings, LibraryView, LiveNest, Material, NestDone, Ply, RefPick, Roll, RollsView, SourceFile, Split, Variant } from "./lib/types";
+  import type { AppView, Edit, ImportReport, ImportSettings, JobSettings, LayupStep, LibraryView, LiveNest, Material, NestDone, Ply, RefPick, Roll, RollsView, SourceFile, Split, Variant } from "./lib/types";
   import { angleColor, pickLabel, variantLabel } from "./lib/geo";
   import Editor from "./lib/Editor.svelte";
   import Thumb from "./lib/Thumb.svelte";
   import Inspector from "./lib/Inspector.svelte";
   import NestView from "./lib/NestView.svelte";
+  import LayupView from "./lib/LayupView.svelte";
   import SplitView from "./lib/SplitView.svelte";
   import MaterialDialog from "./lib/MaterialDialog.svelte";
   import RollsDialog from "./lib/RollsDialog.svelte";
@@ -26,7 +27,13 @@
   let toasts = $state<{ id: number; kind: "info" | "error"; text: string }[]>([]);
   let editor = $state<Editor>();
   let toastSeq = 0;
-  let mode = $state<"plies" | "nest">("plies");
+  let mode = $state<"model" | "plies" | "nest" | "layup">("plies");
+  /** STEP files opened in this session; those of the plies come with the project. */
+  let opened = $state<string[]>([]);
+  let modelPath = $state<string | null>(null);
+  let modelSeq = $state(0);
+  const models = $derived([...new Set([...(view?.models ?? []), ...opened])]);
+  const modelShown = $derived(modelPath && models.includes(modelPath) ? modelPath : (models[0] ?? null));
   let library = $state<LibraryView>({ path: "", materials: [], error: null });
   let showMaterials = $state(false);
   let rolls = $state<RollsView>({ path: "", rolls: [], error: null, today: "" });
@@ -34,6 +41,12 @@
   let showImport = $state(false);
   let sources = $state<SourceFile[] | null>(null);
   let live = $state<LiveNest | null>(null);
+  /** Name of the material in view (Nest); the first one when it is not in the project. */
+  let matSel = $state<string | null>(null);
+  const nest = $derived(view?.nests.find((n) => n.material?.name === matSel) ?? view?.nests[0]);
+  const materialNames = $derived((view?.nests ?? []).flatMap((n) => (n.material ? [n.material.name] : [])));
+  /** Materials still to nest after the one that runs. */
+  let queue = $state<string[]>([]);
   /** Done events that arrived before startNest returned. */
   const earlyDone = new Map<number, NestDone>();
 
@@ -142,7 +155,7 @@
     for (const w of r.warnings.slice(0, 6)) toast(w, "error");
     if (r.warnings.length > 6) toast(`…and ${r.warnings.length - 6} more warnings`, "error");
     if (view?.import.units === "auto" && r.warnings.some((w) => w.includes("$INSUNITS"))) {
-      toast("Wrong size? Set the units in Import settings (next to Reload DXFs).");
+      toast("Wrong size? Set the units in Import settings (next to Reload files).");
     }
   }
 
@@ -172,9 +185,30 @@
     }
   }
 
+  const isStep = (p: string) => /\.(step|stp|p21)$/i.test(p);
+  function openModels(paths: string[]) {
+    opened = [...new Set([...opened, ...paths])];
+    modelPath = paths[0];
+    mode = "model";
+  }
+  /** Adds faces of the model as a ply, or gives ply `id` their outline. */
+  async function addStepPly(faces: number[], inside: boolean, name: string, id: number | null): Promise<boolean> {
+    if (!backend || !modelShown) return false;
+    const before = new Set(plies.map((p) => p.id));
+    if (!(await run(() => backend!.addStepPly(modelShown!, faces, inside, name, id)))) return false;
+    const ply = plies.find((p) => (id == null ? !before.has(p.id) : p.id === id));
+    if (!ply) return true;
+    select(ply.id);
+    toast(id == null ? `Added ${ply.name}. Set its 0° and angles in the Plies view.` : `${ply.name} has the new outline. Check its 0° in the Plies view.`);
+    return true;
+  }
+
   async function importFiles(paths?: string[]) {
     if (!backend) return;
-    const files = paths ?? (await backend.pickDxfFiles());
+    const all = paths ?? (await backend.pickImportFiles());
+    const steps = all.filter(isStep);
+    if (steps.length) openModels(steps);
+    const files = all.filter((p) => !isStep(p));
     if (files.length === 0) return;
     const before = new Set(plies.map((p) => p.id));
     try {
@@ -196,6 +230,7 @@
     try {
       const { view: v, report } = await backend.reload();
       show(v);
+      modelSeq++;
       reportImport(report);
     } catch (e) {
       toast(String(e), "error");
@@ -211,6 +246,9 @@
     selection = [];
     activeId = null;
     live = null;
+    queue = [];
+    opened = [];
+    if (mode === "model") mode = "plies";
     await run(() => backend!.newProject());
   }
 
@@ -221,11 +259,32 @@
     selection = [];
     activeId = null;
     live = null;
+    queue = [];
+    opened = [];
+    if (mode === "model") mode = "plies";
     await run(() => backend!.openProject(path), "Project opened");
+  }
+
+  // ---- layup order
+  /** The last layup change on its way to the backend, so saving can wait for it. */
+  let layupSave: Promise<unknown> = Promise.resolve();
+  function layupCall(f: () => Promise<AppView>, success?: string): Promise<boolean> {
+    const p = run(f, success);
+    layupSave = p;
+    return p;
+  }
+  const setLayup = (kit: string | null, steps: LayupStep[], notes: string) => layupCall(() => backend!.setLayup(kit, steps, notes));
+  const confirmLayup = (kit: string | null, on: boolean) =>
+    layupCall(() => backend!.confirmLayup(kit, on), on ? `Layup order of ${kit == null ? "the plies without a kit" : `kit ${kit}`} confirmed` : undefined);
+  /** Leaves a layup field being typed in, so its text is kept. */
+  function commitField() {
+    if (mode === "layup") (document.activeElement as HTMLElement | null)?.blur?.();
   }
 
   async function save(as = false) {
     if (!backend || !view) return;
+    commitField();
+    await layupSave;
     let path: string | null = null;
     if (as || !view.path) {
       path = await backend.pickProjectToSave(`${view.name || "project"}.plyroll`);
@@ -274,43 +333,72 @@
     return rollCall(() => backend!.deleteRoll(id), `Deleted roll ${id}`);
   }
   function useRoll(id: string) {
-    if (!view) return;
+    const r = rolls.rolls.find((x) => x.id === id);
+    if (!view || !r) return;
     showRolls = false;
-    setJob({ ...view.job, roll: id });
+    setRoll(r.material, id);
   }
-  const bookRoll = () => rollCall(() => backend!.bookRoll(), "Booked on the roll");
+  /** Picks the roll one of the project's materials is cut from. */
+  function setRoll(material: string, id: string | null) {
+    if (!view) return;
+    const job = view.job;
+    if (job.material?.name === material) setJob({ ...job, roll: id });
+    else setJob({ ...job, more_materials: job.more_materials?.map((x) => (x.material.name === material ? { ...x, roll: id } : x)) });
+  }
+  const current = () => nest?.material?.name ?? "";
+  const bookRoll = () => rollCall(() => backend!.bookRoll(current()), "Booked on the roll");
   async function unbookRoll() {
     if (!(await backend!.confirm("Take this nest's booking back? Its length goes back on the roll.", "Take back"))) return;
-    await rollCall(() => backend!.unbookRoll(), "Booking taken back");
+    await rollCall(() => backend!.unbookRoll(current()), "Booking taken back");
   }
 
-  function useMaterial(m: Material) {
+  /** Puts a material in place of the one in view, or updates the project's copy of it. */
+  async function useMaterial(m: Material) {
     if (!view) return;
     showMaterials = false;
-    setJob({ ...view.job, material: structuredClone($state.snapshot(m)) });
+    const name = materialNames.includes(m.name) ? m.name : (nest?.material?.name ?? null);
+    if (await run(() => backend!.replaceMaterial(name, $state.snapshot(m) as Material))) matSel = m.name;
+  }
+  async function addMaterial(m: Material) {
+    showMaterials = false;
+    if (await run(() => backend!.addMaterial($state.snapshot(m) as Material), `Added ${m.name}. Choose the angles cut from it in the Plies view.`)) matSel = m.name;
+  }
+  const removeMaterial = (name: string) => run(() => backend!.removeMaterial(name), `Removed ${name} from the project`);
+  const setPlyMaterial = (name: string) => backend && run(() => backend!.setPlyMaterial([...targetIds], name));
+
+  /** Nests materials one after another. */
+  async function startAll(names: string[]) {
+    if (live || !names.length) return;
+    queue = names.slice(1);
+    matSel = names[0];
+    if (!(await startNest())) queue = [];
   }
 
-  async function startNest(keepLocked = false) {
-    if (!backend || live) return;
+  /** Nests the material in view; false when it did not start. */
+  async function startNest(keepLocked = false): Promise<boolean> {
+    if (!backend || live) return false;
     // Nesting everything again replaces the layout, hand edits and locks included.
-    const r = view?.result;
+    const r = nest?.result;
     if (!keepLocked && r && r.fresh && (r.run.edits > 0 || r.locked.length > 0)) {
       const what = [r.run.edits ? `${r.run.edits} hand edit${r.run.edits === 1 ? "" : "s"}` : "", r.locked.length ? `${r.locked.length} locked pl${r.locked.length === 1 ? "y" : "ies"}` : ""]
         .filter(Boolean)
         .join(" and ");
-      if (!(await backend.confirm(`Nesting again replaces this layout with its ${what}. Locked plies are not kept in place${r.locked.length && !r.sections.length ? " (Nest the unlocked plies keeps them)" : ""}.`, "Nest everything again"))) return;
+      if (!(await backend.confirm(`Nesting again replaces this layout with its ${what}. Locked plies are not kept in place${r.locked.length && !r.sections.length ? " (Nest the unlocked plies keeps them)" : ""}.`, "Nest everything again"))) return false;
     }
     try {
-      const s = await backend.startNest(keepLocked);
+      const s = await backend.startNest(current(), keepLocked);
       live = { run: s.run, time_s: s.time_s, shapes: s.shapes, placements: null, length: null, density: null, elapsed: 0, phase: "start", stopping: false, sections: [], section: null };
       const early = earlyDone.get(s.run);
       if (early) nestDone(early);
+      return true;
     } catch (e) {
       toast(String(e), "error");
+      return false;
     }
   }
   async function stopNest() {
     if (!backend) return;
+    queue = [];
     if (live) live.stopping = true;
     await backend.stopNest();
   }
@@ -319,14 +407,18 @@
       earlyDone.set(d.run, d);
       return;
     }
+    const name = live.shapes.material.name;
     live = null;
     earlyDone.clear();
     show(await backend!.state());
-    if (d.error) toast(`Nesting failed: ${d.error}`, "error");
-    else if (view?.result) {
-      const r = view.result.summary;
-      toast(`${d.stopped ? "Stopped" : "Done"}: ${r.used_length_mm.toFixed(1)} mm, ${(100 * r.utilization_of_usable_area).toFixed(1)}% of usable area${r.verification.ok ? "" : " — FAILED verification"}`, r.verification.ok ? "info" : "error");
+    const on = materialNames.length > 1 ? `${name}: ` : "";
+    const done = view?.nests.find((n) => n.material?.name === name)?.result;
+    if (d.error) toast(`${on}Nesting failed: ${d.error}`, "error");
+    else if (done) {
+      const r = done.summary;
+      toast(`${on}${d.stopped ? "Stopped" : "Done"}: ${r.used_length_mm.toFixed(1)} mm, ${(100 * r.utilization_of_usable_area).toFixed(1)}% of usable area${r.verification.ok ? "" : " — FAILED verification"}`, r.verification.ok ? "info" : "error");
     }
+    if (queue.length) startAll([...queue]);
   }
   async function exportResult() {
     if (!backend) return;
@@ -338,8 +430,14 @@
       const files = await backend.exportResult(dir);
       // The ply drawings folder as one entry, not a name per ply.
       const inFolder = (f: string) => /[\\/]ply-drawings[\\/][^\\/]*$/.test(f);
-      const names = files.filter((f) => !inFolder(f)).map((f) => f.split(/[\\/]/).pop());
+      const inDir = (f: string) => f.slice(dir.replace(/[\\/]$/, "").length + 1);
+      const names = files.filter((f) => !inFolder(f)).map(inDir);
       const drawn = files.filter(inFolder).length;
+      if (names.includes("materials.csv")) {
+        const folders = [...new Set(names.filter((n) => /[\\/]/.test(n)).map((n) => n.split(/[\\/]/)[0]))];
+        toast(`Wrote ${[...folders.map((x) => `${x}/`), ...names.filter((n) => !/[\\/]/.test(n))].join(", ")} to ${dir}`);
+        return;
+      }
       if (drawn) names.push(`ply-drawings/ (${drawn} drawings)`);
       toast(`Wrote ${names.join(", ")} to ${dir}`);
     } catch (e) {
@@ -350,16 +448,16 @@
   // In the Nest view, undo and redo act on hand edits of the layout first, while
   // the layout can be edited (current, no nest running, not booked); otherwise on the project.
   const layoutEditable = $derived.by(() => {
-    const r = view?.result;
+    const r = nest?.result;
     if (mode !== "nest" || !r || !r.fresh || live || view?.running != null) return false;
     return !rolls.rolls.some((x) => x.usage?.some((u) => u.result === r.key));
   });
-  const editUndo = $derived(layoutEditable && !!view?.can_undo_edit);
-  const editRedo = $derived(layoutEditable && !!view?.can_redo_edit);
-  const undoEdit = (redo: boolean) => backend && run(() => backend!.undoEdit(redo));
+  const editUndo = $derived(layoutEditable && !!nest?.can_undo_edit);
+  const editRedo = $derived(layoutEditable && !!nest?.can_redo_edit);
+  const undoEdit = (redo: boolean) => backend && run(() => backend!.undoEdit(current(), redo));
   const undo = () => backend && (editUndo ? undoEdit(false) : view?.can_undo && run(() => backend!.undo()));
   const redo = () => backend && (editRedo ? undoEdit(true) : view?.can_redo && run(() => backend!.redo()));
-  const editResult = (e: Edit) => run(() => backend!.editResult(e));
+  const editResult = (e: Edit) => run(() => backend!.editResult(current(), e));
 
   /** [ / Q turn clockwise, ] / E counter-clockwise; by key so it works on any layout. */
   function turnDir(e: KeyboardEvent): -1 | 0 | 1 {
@@ -390,8 +488,10 @@
     if (mod) {
       const k = e.key.toLowerCase();
       const map: Record<string, () => void> = {
-        "1": () => (mode = "plies"),
-        "2": () => (mode = "nest"),
+        "1": () => (commitField(), (mode = "plies")),
+        "2": () => (commitField(), (mode = "nest")),
+        "3": () => (mode = "layup"),
+        "4": () => (commitField(), models.length ? (mode = "model") : importFiles()),
         s: () => save(e.shiftKey),
         o: openProject,
         i: () => importFiles(),
@@ -399,7 +499,7 @@
         z: () => (e.shiftKey ? redo() : undo()),
         y: redo,
         a: () => {
-          if (typing) return;
+          if (typing || mode !== "plies") return;
           selection = listed.map((p) => p.id);
         },
       };
@@ -482,7 +582,7 @@
         done: nestDone,
       });
       unlisten = await backend.onFileDrop((paths) => {
-        const dxf = paths.filter((p) => /\.dxf$/i.test(p));
+        const dxf = paths.filter((p) => /\.dxf$/i.test(p) || isStep(p));
         const proj = paths.find((p) => /\.plyroll$/i.test(p));
         if (dxf.length) importFiles(dxf);
         else if (proj)
@@ -493,7 +593,7 @@
               run(() => backend!.openProject(proj), "Project opened");
             }
           });
-        else toast("Drop DXF files or a .plyroll project", "error");
+        else toast("Drop DXF files, STEP models or a .plyroll project", "error");
       });
       await backend.onCloseRequested(() => !!view?.dirty);
     })();
@@ -510,9 +610,15 @@
   <header>
     <div class="brand">PlyRoll</div>
     <div class="tabs" role="tablist">
+      {#if models.length}
+        <button role="tab" aria-selected={mode === "model"} class:on={mode === "model"} onclick={() => (mode = "model")} title="Pick plies on the 3D model (⌘4)">3D</button>
+      {/if}
       <button role="tab" aria-selected={mode === "plies"} class:on={mode === "plies"} onclick={() => (mode = "plies")} title="Plies and 0° references (⌘1)">Plies</button>
       <button role="tab" aria-selected={mode === "nest"} class:on={mode === "nest"} onclick={() => (mode = "nest")} title="Material, nesting and cut files (⌘2)"
-        >Nest{#if live}<span class="pulse" title="Nesting"></span>{:else if view?.result && !view.result.fresh}<span class="stale-dot" title="Result out of date"></span>{/if}</button
+        >Nest{#if live}<span class="pulse" title="Nesting"></span>{:else if view?.nests.some((n) => n.used && n.result && !n.result.fresh)}<span class="stale-dot" title="Result out of date"></span>{/if}</button
+      >
+      <button role="tab" aria-selected={mode === "layup"} class:on={mode === "layup"} onclick={() => (mode = "layup")} title="Layup order and plybook (⌘3)"
+        >Layup{#if view?.layups.some((l) => l.status === "check")}<span class="stale-dot" title="A layup order needs a check"></span>{/if}</button
       >
     </div>
     <div class="group">
@@ -521,8 +627,8 @@
       <button onclick={() => save(false)} title="Save (⌘S, ⇧⌘S = Save as)">Save</button>
     </div>
     <div class="group">
-      <button class="primary" onclick={() => importFiles()} title="Import DXF files (⌘I) — or drop them on the window">Import DXF…</button>
-      <button onclick={reload} disabled={!plies.length} title="Re-read every DXF; 0° references are kept, changed outlines are flagged">Reload DXFs</button>
+      <button class="primary" onclick={() => importFiles()} title="Import DXF drawings or STEP models (⌘I) — or drop them on the window">Import…</button>
+      <button onclick={reload} disabled={!plies.length} title="Re-read every DXF and STEP file; 0° references are kept, changed outlines are flagged">Reload files</button>
       <button onclick={openImportSettings} title="Units and gap tolerances for reading DXFs">Import settings…</button>
     </div>
     <div class="group">
@@ -548,22 +654,49 @@
 
   {#if !view}
     <div class="empty"><p>Loading…</p></div>
+  {:else if mode === "model" && modelShown && backend}
+    {#await import("./lib/ModelView.svelte")}
+      <div class="empty"><p>Loading…</p></div>
+    {:then { default: ModelView }}
+      <ModelView
+        {view}
+        {backend}
+        paths={models}
+        path={modelShown}
+        seq={modelSeq}
+        active={activeId}
+        keys={!showMaterials && !showImport && !showRolls && !showHelp}
+        onpath={(p) => (modelPath = p)}
+        onopen={() => importFiles()}
+        onadd={addStepPly}
+        onply={(id, open) => (select(id), open && (mode = "plies"))}
+        onfail={(m) => toast(m, "error")}
+      />
+    {/await}
   {:else if plies.length === 0}
     <div class="empty">
       <div class="drop">
         <h1>Set the fibre direction of every ply</h1>
-        <p>Import the DXF outlines exported from CAD. Then mark which way 0° runs on each shape and list the ply angles you need.</p>
-        <button class="primary big" onclick={() => importFiles()}>Import DXF files…</button>
-        <p class="hint">or drop DXF files here · <button class="link" onclick={openProject}>open a project</button></p>
+        <p>Import the DXF outlines exported from CAD, or a STEP model and pick the faces of each ply. Then mark which way 0° runs on each shape and list the ply angles you need.</p>
+        <button class="primary big" onclick={() => importFiles()}>Import DXF or STEP files…</button>
+        <p class="hint">or drop files here · <button class="link" onclick={openProject}>open a project</button></p>
       </div>
     </div>
-  {:else if mode === "nest"}
+  {:else if mode === "nest" && nest}
     <NestView
       {view}
+      {nest}
+      queued={queue}
       {library}
       {live}
       onjob={setJob}
+      onselect={(name) => (matSel = name)}
+      onmaterial={useMaterial}
+      onadd={addMaterial}
+      onremove={removeMaterial}
+      onroll={(id) => setRoll(current(), id)}
       onstart={startNest}
+      onstartall={startAll}
       onstop={stopNest}
       onexport={exportResult}
       onmanage={() => (showMaterials = true)}
@@ -576,8 +709,11 @@
       onunbook={unbookRoll}
       onedit={editResult}
       onundoedit={undoEdit}
+      onlayup={() => (mode = "layup")}
       keys={!showMaterials && !showImport && !showRolls && !showHelp}
     />
+  {:else if mode === "layup"}
+    <LayupView {view} onsave={setLayup} onconfirm={confirmLayup} onjob={setJob} onplies={() => (mode = "plies")} keys={!showMaterials && !showImport && !showRolls && !showHelp} />
   {:else}
     <main>
       <nav class="list">
@@ -637,6 +773,8 @@
         <Inspector
           {active}
           selected={selectedPlies.length ? selectedPlies : [active]}
+          materials={materialNames}
+          onmaterial={setPlyMaterial}
           {pointsMode}
           onpick={pick}
           ontogglepoints={() => (pointsMode = !pointsMode)}
@@ -655,11 +793,13 @@
   {#if showMaterials && view}
     <MaterialDialog
       {library}
-      current={view.job.material?.name ?? null}
+      current={nest?.material?.name ?? null}
+      names={materialNames}
       onsave={saveMaterial}
       ondelete={deleteMaterial}
       onimport={importMaterials}
       onuse={useMaterial}
+      onadd={addMaterial}
       onclose={() => (showMaterials = false)}
     />
   {/if}
@@ -668,8 +808,9 @@
     <RollsDialog
       {rolls}
       {library}
-      material={view.job.material?.name ?? null}
-      current={view.job.roll ?? null}
+      material={nest?.material?.name ?? null}
+      materials={materialNames}
+      current={nest?.roll ?? null}
       onsave={saveRoll}
       ondelete={deleteRoll}
       onuse={useRoll}
@@ -698,7 +839,7 @@
         <dt>V, double-click</dt><dd>fit view · wheel zooms · drag pans</dd>
         <dt>⌫</dt><dd>remove selected plies</dd>
         <dt>⌘Z / ⇧⌘Z</dt><dd>undo / redo (in Nest: layout edits first)</dd>
-        <dt>⌘1 / ⌘2</dt><dd>plies / nest</dd>
+        <dt>⌘1 / ⌘2 / ⌘3</dt><dd>plies / nest / layup</dd>
       </dl>
       <h3>Nest: editing the layout</h3>
       <dl>
@@ -709,6 +850,13 @@
         <dt>[ ]</dt><dd>fine turn within the fibre tolerance</dd>
         <dt>L</dt><dd>lock / unlock</dd>
         <dt>Esc</dt><dd>clear the selection</dd>
+      </dl>
+      <h3>Layup</h3>
+      <dl>
+        <dt>drag rows</dt><dd>change the order</dd>
+        <dt>click, ⇧-, ⌘-click</dt><dd>select one / a range / add</dd>
+        <dt>↑ ↓ · ⌥↑ ⌥↓</dt><dd>go to a row · move the selection</dd>
+        <dt>⌫</dt><dd>remove selected instructions</dd>
       </dl>
       <p class="hint">With plies locked on a Mixed nest, <b>Nest the unlocked plies</b> keeps them in place and nests the rest on the roll after the last of them.</p>
       <button onclick={() => (showHelp = false)}>Close</button>
@@ -727,9 +875,12 @@
     height: 100vh;
     display: grid;
     grid-template-rows: auto 1fr;
+    /* A wide header wraps instead of widening the page. */
+    grid-template-columns: minmax(0, 1fr);
   }
   header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding: 8px 12px;

@@ -1,14 +1,22 @@
 <script lang="ts">
-  import type { AppView, Edit, Grouping, JobSettings, LibraryView, LiveNest as Live, Material, Paper, PlyDrawings, Roll, RollsView } from "./types";
+  import type { AppView, Edit, Grouping, JobSettings, LibraryView, LiveNest as Live, Material, MaterialNest, Paper, PlyDrawings, Roll, RollsView } from "./types";
   import RollView from "./RollView.svelte";
 
   let {
     view,
+    nest,
+    queued,
     library,
     rolls,
-    live,
+    live: running_,
     onjob,
+    onselect,
+    onmaterial,
+    onadd,
+    onremove,
+    onroll,
     onstart,
+    onstartall,
     onstop,
     onexport,
     onmanage,
@@ -20,15 +28,31 @@
     onunbook,
     onedit,
     onundoedit,
+    onlayup,
     keys = true,
   }: {
     view: AppView;
+    /** The material in view and its nest. */
+    nest: MaterialNest;
+    /** Materials waiting to be nested after the one that runs. */
+    queued: string[];
     library: LibraryView;
     rolls: RollsView;
     live: Live | null;
     onjob: (job: JobSettings) => void;
+    /** Shows another material of the project. */
+    onselect: (name: string) => void;
+    /** Puts a material in place of the one in view. */
+    onmaterial: (m: Material) => void;
+    /** Adds a material to the project. */
+    onadd: (m: Material) => void;
+    onremove: (name: string) => void;
+    /** Picks the roll the material in view is cut from. */
+    onroll: (id: string | null) => void;
     /** With `keepLocked`, locked plies stay and the rest is nested after them. */
     onstart: (keepLocked?: boolean) => void;
+    /** Nests these materials one after another. */
+    onstartall: (names: string[]) => void;
     onstop: () => void;
     onexport: () => void;
     onmanage: () => void;
@@ -42,17 +66,42 @@
     /** A hand edit of the result; false when it was refused. */
     onedit: (e: Edit) => Promise<boolean>;
     onundoedit: (redo: boolean) => void;
+    /** Opens the Layup view. */
+    onlayup: () => void;
     /** Keyboard shortcuts are active (no dialog open). */
     keys?: boolean;
   } = $props();
 
   let roll = $state<RollView>();
   const job = $derived(view.job);
-  const mat = $derived(job.material);
+  const mat = $derived(nest.material);
+  const several = $derived(view.nests.length > 1);
+  // The nest that runs, when it is this material's.
+  const live = $derived(running_ && running_.shapes.material.name === mat?.name ? running_ : null);
+  const elsewhere = $derived(running_ && !live ? running_ : null);
   const libEntry = $derived(mat ? library.materials.find((m) => m.name === mat.name) : undefined);
   const libDiffers = $derived(!!libEntry && JSON.stringify(libEntry) !== JSON.stringify(mat));
-  const running = $derived(live != null || view.running != null);
-  const result = $derived(view.result);
+  const running = $derived(running_ != null || view.running != null);
+  const result = $derived(nest.result);
+
+  // ---- several materials
+  const stateOf = (n: MaterialNest): { text: string; cls: string } =>
+    running_ && running_.shapes.material.name === n.material?.name
+      ? { text: "nesting…", cls: "check" }
+      : queued.includes(n.material?.name ?? "")
+        ? { text: "waiting", cls: "check" }
+        : !n.used
+          ? { text: "no plies", cls: "none" }
+          : !n.result
+            ? { text: "not nested", cls: "unset" }
+            : !n.result.fresh
+              ? { text: "out of date", cls: "check" }
+              : !n.result.summary.verification.ok
+                ? { text: "failed", cls: "unset" }
+                : { text: "nested", cls: "ok" };
+  const open = $derived(view.nests.filter((n) => n.used && !(n.result?.fresh && n.result.summary.verification.ok)));
+  const addable = $derived(library.materials.filter((m) => !view.nests.some((n) => n.material?.name === m.name)));
+  const swappable = $derived(library.materials.filter((m) => m.name === mat?.name || addable.includes(m)));
 
   const PRESETS = [
     { s: 30, label: "30 s" },
@@ -62,12 +111,11 @@
 
   function pickMaterial(name: string) {
     const m = library.materials.find((x) => x.name === name);
-    // A roll of another material no longer fits the job.
-    if (m) onjob({ ...job, material: structuredClone($state.snapshot(m)), roll: jobRoll && jobRoll.material !== name ? null : (job.roll ?? null) });
+    if (m) onmaterial(m);
   }
 
   // ---- roll inventory
-  const jobRoll = $derived(job.roll ? (rolls.rolls.find((r) => r.id === job.roll) ?? null) : null);
+  const jobRoll = $derived(nest.roll ? (rolls.rolls.find((r) => r.id === nest.roll) ?? null) : null);
   const rollChoices = $derived(mat ? rolls.rolls.filter((r) => r.material === mat.name) : []);
   const expired = (r: Roll) => !!r.expires && r.expires < rolls.today;
   // Where the current nest is booked, if anywhere.
@@ -84,7 +132,7 @@
   const need = $derived(live ? (live.length != null && live.placements ? live.length / 1000 : null) : result ? result.used_length / 1000 : null);
   const short = $derived(rollLeft != null && need != null && need > rollLeft + 1e-9);
   function pickRoll(id: string) {
-    if ((id || null) !== (job.roll ?? null)) onjob({ ...job, roll: id || null });
+    if ((id || null) !== nest.roll) onroll(id || null);
   }
 
   // ---- 1:1 templates
@@ -120,7 +168,8 @@
   // Kits with plies to cut, in project order (no kit last), as nested kit by kit.
   const kits = $derived.by(() => {
     const seen: (string | null)[] = [];
-    for (const v of view.plies.flatMap((p) => p.variants)) if (v.qty > 0 && !seen.includes(v.kit ?? null)) seen.push(v.kit ?? null);
+    for (const v of view.plies.flatMap((p) => p.variants))
+      if (v.qty > 0 && (v.material ?? view.nests[0].material?.name) === mat?.name && !seen.includes(v.kit ?? null)) seen.push(v.kit ?? null);
     return [...seen.filter((k) => k != null), ...seen.filter((k) => k == null)];
   });
   const kitName = (k: string | null) => k ?? "no kit";
@@ -148,7 +197,7 @@
     }
   });
   const editBlock = $derived(
-    !result || live || view.running != null
+    !result || running
       ? "Nesting…"
       : !result.fresh
         ? "Out of date: nest again first."
@@ -191,9 +240,14 @@
     e.preventDefault();
   }
 
-  const exportBlock = $derived(
+  // The export holds every material, so each needs a good nest.
+  const nestBlock = $derived(
     !result ? "Nothing nested yet" : !result.fresh ? "Out of date: nest again first" : !result.summary.verification.ok ? "Failed verification" : null,
   );
+  const allBlock = $derived(several ? (open.length ? `Every material needs a finished nest first: ${open.map((n) => `${n.material?.name} (${stateOf(n).text})`).join(", ")}` : null) : nestBlock);
+  // The plybook needs every kit's layup order confirmed.
+  const openLayups = $derived(job.plybook ? view.layups.filter((l) => l.status !== "ok") : []);
+  const exportBlock = $derived(allBlock ?? (openLayups.length ? `The plybook needs a confirmed layup order (${openLayups.map((l) => (l.kit == null ? "no kit" : `kit ${l.kit}`)).join(", ")})` : null));
 </script>
 
 <svelte:window {onkeydown} />
@@ -201,7 +255,17 @@
 <div class="nest">
   <aside class="job">
     <section>
-      <h4>Material</h4>
+      <h4>Material{several ? "s" : ""}</h4>
+      {#if several}
+        <div class="mats" role="tablist" aria-label="Materials of the project">
+          {#each view.nests as n (n.material?.name)}
+            <button role="tab" aria-selected={n === nest} class:on={n === nest} onclick={() => n.material && onselect(n.material.name)}>
+              <b>{n.material?.name}</b>
+              <span class="badge {stateOf(n).cls}">{stateOf(n).text}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
       {#if library.materials.length === 0 && !mat}
         <p class="hint">Your material library is empty.</p>
         <button class="primary" onclick={onmanage}>Add a material…</button>
@@ -209,7 +273,7 @@
         <select value={mat?.name ?? ""} onchange={(e) => pickMaterial((e.currentTarget as HTMLSelectElement).value)} disabled={running}>
           {#if !mat}<option value="" disabled>Choose a material…</option>{/if}
           {#if mat && !libEntry}<option value={mat.name}>{mat.name} (project copy)</option>{/if}
-          {#each library.materials as m (m.name)}
+          {#each swappable as m (m.name)}
             <option value={m.name}>{m.name}</option>
           {/each}
         </select>
@@ -229,6 +293,23 @@
               <button class="link" onclick={() => mat && onaddmaterial(mat)}>Add it to the library</button></p>
           {/if}
         {/if}
+        {#if mat && addable.length}
+          <select
+            class="add"
+            value=""
+            disabled={running}
+            onchange={(e) => {
+              const m = addable.find((x) => x.name === e.currentTarget.value);
+              e.currentTarget.value = "";
+              if (m) onadd(m);
+            }}
+            title="For a job cut from several materials: each is nested on its own roll"
+          >
+            <option value="" disabled>Add another material…</option>
+            {#each addable as m (m.name)}<option value={m.name}>{m.name}</option>{/each}
+          </select>
+        {/if}
+        {#if several && mat}<button class="manage" disabled={running} onclick={() => onremove(mat!.name)}>Remove {mat.name}</button>{/if}
         <button class="manage" onclick={onmanage}>Manage materials…</button>
       {/if}
     </section>
@@ -238,15 +319,15 @@
       {#if !mat}
         <p class="hint">Choose a material first.</p>
       {:else}
-        <select value={job.roll ?? ""} onchange={(e) => pickRoll((e.currentTarget as HTMLSelectElement).value)}>
+        <select value={nest.roll ?? ""} onchange={(e) => pickRoll((e.currentTarget as HTMLSelectElement).value)}>
           <option value="">No roll picked</option>
-          {#if job.roll && (!jobRoll || jobRoll.material !== mat.name)}<option value={job.roll}>{job.roll}</option>{/if}
+          {#if nest.roll && (!jobRoll || jobRoll.material !== mat.name)}<option value={nest.roll}>{nest.roll}</option>{/if}
           {#each rollChoices as r (r.id)}
             <option value={r.id}>{r.id} · {r.remaining_m.toFixed(2)} m{r.batch ? ` · ${r.batch}` : ""}{expired(r) ? " · expired" : ""}</option>
           {/each}
         </select>
-        {#if job.roll && !jobRoll}
-          <p class="note">Roll {job.roll} is not in the inventory. Pick another roll, or none.</p>
+        {#if nest.roll && !jobRoll}
+          <p class="note">Roll {nest.roll} is not in the inventory. Pick another roll, or none.</p>
         {:else if jobRoll && jobRoll.material !== mat.name}
           <p class="note">Roll {jobRoll.id} is {jobRoll.material}, not {mat.name}.</p>
         {:else if jobRoll}
@@ -278,7 +359,7 @@
           <input type="number" min="1" max="3600" value={job.time_s} disabled={running} onchange={(e) => setTime(Number((e.currentTarget as HTMLInputElement).value))} /> s
         </label>
       </div>
-      <p class="hint">Longer runs usually save a little more material. You can stop at any time and keep the best layout so far.</p>
+      <p class="hint">Longer runs usually save a little more material. You can stop at any time and keep the best layout so far.{several ? " Each material gets this time." : ""}</p>
     </section>
 
     <section>
@@ -312,34 +393,41 @@
     </section>
 
     <section class="go">
-      {#if !view.nest_ready.ok}
-        <p class="blocked">{view.nest_ready.message}</p>
-        {#if !view.ready.ok}<button class="link" onclick={onplies}>Go to the plies</button>{/if}
+      {#if !nest.ready.ok}
+        <p class="blocked">{nest.ready.message}</p>
+        {#if !view.ready.ok || !nest.used}<button class="link" onclick={onplies}>Go to the plies</button>{/if}
         {#if view.too_wide > 0}
           <button onclick={onautosplit} title="Cuts each one along the fibre into as few pieces as fit; check or move the cuts in the Plies view">
             Split {view.too_wide} too-wide angle{view.too_wide === 1 ? "" : "s"} automatically
           </button>
         {/if}
       {:else}
-        <p class="hint">{view.nest_ready.message}</p>
+        <p class="hint">{nest.ready.message}</p>
       {/if}
       {#if running}
-        <button class="big stop" onclick={onstop} disabled={live?.stopping}>{live?.stopping ? "Stopping…" : "Stop and keep best"}</button>
+        <button class="big stop" onclick={onstop} disabled={running_?.stopping}>{running_?.stopping ? "Stopping…" : "Stop and keep best"}</button>
+        {#if queued.length}<p class="hint">Then: {queued.join(", ")}. Stop also cancels {queued.length === 1 ? "it" : "them"}.</p>{/if}
       {:else}
         {#if keepable}
-          <button class="big primary" onclick={() => onstart(true)} disabled={!view.nest_ready.ok}>Nest the unlocked plies</button>
+          <button class="big primary" onclick={() => onstart(true)} disabled={!nest.ready.ok}>Nest the unlocked plies</button>
           <p class="hint">
             Keeps the {result!.locked.length} locked pl{result!.locked.length === 1 ? "y" : "ies"} where {result!.locked.length === 1 ? "it is" : "they are"} and nests
             the rest on the roll after the last of them. Gaps between locked plies are not filled.
           </p>
-          <button class="big" onclick={() => onstart(false)} disabled={!view.nest_ready.ok}>Nest everything again</button>
+          <button class="big" onclick={() => onstart(false)} disabled={!nest.ready.ok}>Nest everything again</button>
         {:else}
-          <button class="big primary" onclick={() => onstart(false)} disabled={!view.nest_ready.ok}>{result ? "Nest again" : "Nest"}</button>
+          <button class="big primary" onclick={() => onstart(false)} disabled={!nest.ready.ok}>Nest{several ? ` ${mat?.name}` : ""}{result ? " again" : ""}</button>
+          {#if several && open.length && !(open.length === 1 && open[0] === nest)}
+            <button class="big" onclick={() => onstartall(open.map((n) => n.material!.name))} disabled={open.some((n) => !n.ready.ok)} title={open.map((n) => n.material?.name).join(", ")}
+              >Nest all that need it ({open.length})</button
+            >
+          {/if}
           {#if result?.fresh && result.locked.length && result.sections.length}
             <p class="hint">Kit by kit, locked plies cannot be kept when nesting again: nesting replaces the whole layout. Keeping locked plies works on nests made with the Mixed layout.</p>
           {/if}
         {/if}
       {/if}
+      {#if elsewhere}<p class="hint">Nesting {elsewhere.shapes.material.name}: {fmtTime(elsewhere.elapsed)} of {fmtTime(elsewhere.time_s)}.</p>{/if}
       {#if live}
         <div class="progress" title="{live.phase}">
           <div class="fill" style="width:{Math.min(100, (100 * live.elapsed) / live.time_s)}%"></div>
@@ -391,7 +479,7 @@
       {#if !result.fresh}
         <div class="stale">
           <b>Out of date.</b> {result.stale_reason}
-          <button onclick={() => onstart(false)} disabled={!view.nest_ready.ok}>Nest again</button>
+          <button onclick={() => onstart(false)} disabled={!nest.ready.ok}>Nest again</button>
         </div>
       {/if}
       <div class="verdict" class:ok={result.summary.verification.ok}>
@@ -437,8 +525,8 @@
             <button onclick={toggleLock} disabled={!selected.length} title="Locked plies cannot be moved or turned (L)">{allLocked ? "Unlock" : "Lock"}</button>
           </div>
           <div class="tools">
-            <button onclick={() => onundoedit(false)} disabled={!view.can_undo_edit} title="Undo the last move, turn or lock (⌘Z)">Undo</button>
-            <button onclick={() => onundoedit(true)} disabled={!view.can_redo_edit} title="Redo (⇧⌘Z)">Redo</button>
+            <button onclick={() => onundoedit(false)} disabled={!nest.can_undo_edit} title="Undo the last move, turn or lock (⌘Z)">Undo</button>
+            <button onclick={() => onundoedit(true)} disabled={!nest.can_redo_edit} title="Redo (⇧⌘Z)">Redo</button>
             {#if result.summary.verification.bad.length}
               <button class="link" onclick={() => (selected = [...result.summary.verification.bad])}>Select the plies with problems</button>
             {/if}
@@ -480,18 +568,28 @@
           </div>
         {/if}
       </div>
+      <div class="tpl">
+        <span class="lbl">Plybook</span>
+        <div class="seg">
+          <button class:on={!job.plybook} onclick={() => job.plybook && onjob({ ...job, plybook: false })}>Off</button>
+          <button class:on={!!job.plybook} onclick={() => !job.plybook && onjob({ ...job, plybook: true })} title="Layup sheets with cut numbers and a drawing of every ply in layup order"
+            >plybook.pdf</button
+          >
+        </div>
+        {#if openLayups.length}<button class="link" onclick={onlayup}>Check the layup order</button>{/if}
+      </div>
       <button class="primary big" onclick={onexport} disabled={!!exportBlock} title={exportBlock ?? "Write the cut files, report.pdf and labels.csv"}>Export cut files…</button>
       {#if exportBlock}<p class="hint">{exportBlock}.</p>{:else}<p class="hint">
-          Writes layout.dxf (CUT, MARK, LABEL, ROLL layers), report.pdf (numbers, layout, kit checklist), labels.csv for label printers, plies.csv, layout.svg and
+          {#if several}Writes a folder per material with{:else}Writes{/if} layout.dxf (CUT, MARK, LABEL, ROLL layers), report.pdf (numbers, layout, kit checklist), labels.csv for label printers, plies.csv, layout.svg and
           report.json{#if paper}, and templates.pdf: the layout at true size on {paperName(paper)}, to print at 100% and tape together{/if}{#if drawings}. Also a DXF of
-            every ply at every angle {drawings.turn === "as-cut" ? "turned as cut" : "as drawn"}, {drawings.files === "per-ply" ? "one file per ply in ply-drawings/" : "all in ply-drawings.dxf"}{/if}.
+            every ply at every angle {drawings.turn === "as-cut" ? "turned as cut" : "as drawn"}, {drawings.files === "per-ply" ? "one file per ply in ply-drawings/" : "all in ply-drawings.dxf"}{/if}{#if job.plybook}. Also plybook.pdf: layup sheets and a drawing of every ply in layup order{several ? ", across the materials" : ""}{/if}.
         </p>{/if}
       {#if booking}
         <div class="booking">
           Booked {booking.usage.length_m.toFixed(2)} m on roll <b>{booking.roll.id}</b> ({booking.usage.date}).
           <button class="link" onclick={onunbook}>Take back</button>
         </div>
-      {:else if !exportBlock && jobRoll && mat && jobRoll.material === mat.name}
+      {:else if !nestBlock && jobRoll && mat && jobRoll.material === mat.name}
         <button class="big" onclick={onbook} disabled={short} title={short ? "The roll is too short for this nest" : "Once the job is cut"}
           >Book {(result.used_length / 1000).toFixed(2)} m on roll {jobRoll.id}</button
         >
@@ -547,6 +645,31 @@
     border: 1px solid var(--line-strong);
     background: var(--field);
     color: var(--ink);
+  }
+  .mats {
+    display: grid;
+    gap: 4px;
+    margin-bottom: 10px;
+  }
+  .mats button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-align: left;
+  }
+  .mats b {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mats button.on {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .add {
+    margin-top: 4px;
   }
   .facts,
   .stats {

@@ -14,12 +14,12 @@ use crate::report::{KitGroup, ReportMeta, RunInfo, Summary, checklist};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 
 // A4 landscape, points.
-const PAGE_W: f32 = 841.89;
-const PAGE_H: f32 = 595.28;
-const MARGIN: f32 = 36.0;
-const BODY_W: f32 = PAGE_W - 2.0 * MARGIN;
+pub(crate) const PAGE_W: f32 = 841.89;
+pub(crate) const PAGE_H: f32 = 595.28;
+pub(crate) const MARGIN: f32 = 36.0;
+pub(crate) const BODY_W: f32 = PAGE_W - 2.0 * MARGIN;
 /// Lowest y the body may use; the footer sits below it.
-const BOTTOM: f32 = MARGIN + 16.0;
+pub(crate) const BOTTOM: f32 = MARGIN + 16.0;
 
 pub(crate) const REG: Name = Name(b"F1");
 pub(crate) const BOLD: Name = Name(b"F2");
@@ -56,7 +56,7 @@ pub(crate) struct Doc {
 
 impl Doc {
     /// A new A4 landscape page.
-    fn new_page(&mut self) -> &mut Content {
+    pub(crate) fn new_page(&mut self) -> &mut Content {
         self.new_page_sized(PAGE_W, PAGE_H)
     }
     pub(crate) fn new_page_sized(&mut self, w: f32, h: f32) -> &mut Content {
@@ -564,7 +564,7 @@ fn checklist_page(doc: &mut Doc, meta: &ReportMeta, cont: bool) -> f32 {
             "Tick each ply as you pick it. The cut number matches the layout and the order column of plies.csv; @ is the distance from the roll start.",
         );
         y -= 10.0;
-        text(c, REG, 8.5, MARGIN, y, MUTED, "Kits and plies are in project order (shape, then angle); the project has no layup sequence.");
+        text(c, REG, 8.5, MARGIN, y, MUTED, "Kits and plies are in project order (shape, then angle), for picking. This is not the layup order.");
         y -= 6.0;
     }
     y -= 12.0;

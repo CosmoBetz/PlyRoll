@@ -38,12 +38,14 @@
     return null;
   });
   const missing = $derived(sources?.filter((s) => !s.found) ?? []);
-  const unitless = $derived(sources?.filter((s) => s.file_units === "none") ?? []);
+  const unitless = $derived(sources?.filter((s) => s.file_units === "none" && !isStep(s)) ?? []);
 
   const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
+  const isStep = (s: SourceFile) => /\.(step|stp|p21)$/i.test(s.path);
   function unitsShown(s: SourceFile): string {
     if (!s.found) return "file not found";
     if (s.file_units == null) return "unreadable";
+    if (isStep(s)) return s.file_units === "none" ? "none, read as mm" : s.file_units;
     const declared = s.file_units === "none" ? "none" : s.file_units;
     const used = form.units !== "auto" ? form.units : s.file_units === "none" ? "mm" : s.file_units;
     return declared === used ? declared : `${declared} → read as ${used}`;
@@ -91,13 +93,13 @@
       </p>
 
       {#if sources == null}
-        <p class="wide hint">Reading the DXFs…</p>
+        <p class="wide hint">Reading the files…</p>
       {:else if sources.length}
         <table class="wide">
-          <thead><tr><th>DXF</th><th>Units</th><th class="n">Plies</th></tr></thead>
+          <thead><tr><th>File</th><th>Units</th><th class="n">Plies</th></tr></thead>
           <tbody>
             {#each sources as s (s.path)}
-              <tr class:bad={!s.found} class:warn={s.found && s.file_units === "none" && form.units === "auto"}>
+              <tr class:bad={!s.found} class:warn={s.found && s.file_units === "none" && !isStep(s) && form.units === "auto"}>
                 <td title={s.path}>{base(s.path)}</td>
                 <td>{unitsShown(s)}</td>
                 <td class="n">{s.plies}</td>
@@ -117,9 +119,9 @@
         {#if plyCount === 0}
           Used for the next import.
         {:else if missing.length}
-          <span class="bad">{missing.length === 1 ? "A DXF is" : `${missing.length} DXFs are`} missing. Every file must be found to apply new settings.</span>
+          <span class="bad">{missing.length === 1 ? "A file is" : `${missing.length} files are`} missing. Every file must be found to apply new settings.</span>
         {:else}
-          Applying re-reads every DXF. 0° references are kept; a ply whose outline only changes scale stays confirmed, any other change is flagged for a
+          For DXFs; STEP models carry their own unit. Applying re-reads every file. 0° references are kept; a ply whose outline only changes scale stays confirmed, any other change is flagged for a
           check. Undo goes back.
         {/if}
       </p>

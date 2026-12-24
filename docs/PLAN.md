@@ -1,6 +1,30 @@
 # PlyRoll — plan for a free, local 2D nesting tool for prepreg plies
 
-Status: revised 2026-11-22. **Phase 1 (CLI) is built. Phase 2 has the orientation editor, material library, job settings, live nesting, saved results, cut-file export, reports and import settings. Phase 3 has kit-by-kit nesting, roll inventory, 1:1 tiled templates, hand editing of a nest, splitting plies that are wider than the roll, filling holes with other plies and DXF ply drawings for the plybook. Cutter formats (HPGL, G-code, cut sequencing) are deferred: the cutting shop's own software makes the NC code from the DXF.** See the README for usage.
+Status: revised 2026-12-24. **Phase 1 (CLI) is built. Phase 2 has the orientation editor, material library, job settings, live nesting, saved results, cut-file export, reports and import settings. Phase 3 has kit-by-kit nesting, roll inventory, 1:1 tiled templates, hand editing of a nest, splitting plies that are wider than the roll, filling holes with other plies, DXF ply drawings for the plybook, a layup order with a PDF plybook, several materials in one project, and STEP import with a 3D view. Cutter formats (HPGL, G-code, cut sequencing) are deferred: the cutting shop's own software makes the NC code from the DXF.** See the README for usage.
+
+**Phase 3, STEP import and 3D view:**
+- **Reader:** `step-io` (pure Rust, pinned, API still experimental) is used only in `plyroll-core::step`. Its results are tested against OpenCascade on the files in `tests/data/step` (`make.py` writes them).
+- **Flattening:** exact cases only: planes, cylinders, cones and extruded curves, recognised by shape, so spline versions work too. Connected faces unroll over their shared edges. Tubes are cut open along a line. Anything curved in two directions is refused with the reason.
+- **Side and direction:** the pattern is seen from a chosen side of the first picked face. Its x is the model's X (Y where X points out of the face). 0° is never set automatically.
+- **Reload:** a ply remembers its faces by area, perimeter and position (`ProjectPly.step`). A face that is not found again flags the ply, which keeps its old outline and cannot be nested until it is checked.
+- **Files:** a project with STEP plies is saved as version 2.
+- **Not done:** draping with a shear map, darts, length change through a thick laminate, laps, 3D pictures in the plybook, STL.
+
+**Phase 3, several materials in one project:**
+- **Model:** the material belongs to the angle row (`Variant.material`; none = the project's first material). Further materials, each with its roll, are in `job.more_materials`. They are only added, replaced or removed through `materials.rs`, which also updates the rows and layup steps. A material that still has plies cannot be removed.
+- **Nesting:** one complete nest per material, each with its own fingerprint, hand edits and booking. The solver and the layout stay single-material. An unconfirmed 0° only blocks the nest of the material it is cut from.
+- **Layup:** one order across all materials. A row moved to another material keeps its place and puts the order back to *check*.
+- **Export:** a folder per material, one plybook and `materials.csv`. All nests must be current and pass verification before any cut file is written. Cut numbers restart per material, so the plybook prints the material beside each number.
+- **Files:** a project with several materials is saved as version 2, which PlyRoll 1.0.0 refuses. Projects with one material stay at version 1, and their nests stay valid.
+- **Not done:** several materials in a job CSV.
+
+**Phase 3, layup order and PDF plybook:**
+- **Model:** `Project.layups` holds one ordered list per kit, for one set. A step is a ply (project ply id and angle, with an optional note) or an instruction for work that is not cut from the roll. It is outside the result fingerprint, so changing the order never makes a nest out of date.
+- **Checking:** quantities stay the source of truth. `layup::LayupState` compares the saved order with them on every read: extra steps are dropped, missing plies are added at the end and marked new, and either puts the order back to *check*. States are *unset*, *check* and *ok*, like the 0° reference. Only the user confirms an order.
+- **Plybook:** `Project::plybook` ties each step to its cut plies, per set and per piece of a split ply. It is refused when a kit is not confirmed, or unless every cut ply belongs to exactly one step. The CLI checks the orders before it starts the solver.
+- **plybook.pdf:** per kit a layup sheet for each set (tick box, cut number, position, note, sign-off), then a drawing of each ply in order. Drawings use the as-cut geometry turned so 0° runs left to right. This assumes the reader wants the face that is up on the cutter (§9, question 2). Flat drawings hold no position on the tool, so none is shown.
+- **App:** a Layup view (⌘3) with dragging, keyboard moves, notes and instructions, and a plybook switch there and above Export. **CLI:** `--plybook`, and `plyroll layup` to list the orders.
+- **Not done:** step numbers on labels or in the cut DXF, and ply positions on the tool (that needs the 3D part).
 
 **Phase 3, ply drawings for the plybook (§5.6):**
 - **What:** a DXF of every ply at every angle it is cut at (one per shape and angle; copies and kits add none, a split ply comes as its pieces), with the `CUT`, `MARK` and `LABEL` layers of layout.dxf, the fibre line and a caption (`rib +45°`).
@@ -73,7 +97,7 @@ Status: revised 2026-11-22. **Phase 1 (CLI) is built. Phase 2 has the orientatio
 - **report.pdf** (A4 landscape, written with `pdf-writer`, base fonts only, nothing embedded): material, used length, both utilisations, scrap, cost, verification, solve time; the layout coloured by angle with cut numbers and a position scale, split into stacked strips for long jobs; then a kit checklist with one tick box per ply, its cut number and position on the roll.
 - **labels.csv:** one row per cut ply for label printers (ZPL stays P2).
 - **One cut number everywhere:** `plies.csv` order, `labels.csv`, and the report all use `export::cut_order`.
-- **Differences from §5.7:** the checklist is in project order (kit, shape, angle) because the model has no layup sequence yet. Like the cut files, the report and labels are only written when verification passes. The date is UTC.
+- **Differences from §5.7:** the checklist is in project order (kit, shape, angle) because it is for picking; the layup order came later and is in the plybook. Like the cut files, the report and labels are only written when verification passes. The date is UTC.
 - **Checked:** unit tests for the checklist (every ply once, kits in order, no-kit last), labels.csv against plies.csv, and no report on a failed layout. Reports for the demo (2 pages) and a 5-set job (11.5 m, 220 plies, 4 pages) were read page by page; Ghostscript parses them without errors.
 
 **Phase 2, second part (material library, nesting, results):**
@@ -177,7 +201,7 @@ Source: [Nest & Cut feature page](https://nestandcut.com/nesting-software-featur
 | Multiple sheets of different sizes and shapes | Rolls first; remnant sheets later | Rolls in MVP, remnants later |
 | Multiplicity (repeat a few layouts) | Useful for production runs of N identical layups | Later |
 | Standard parts gallery | Low value (plies come from CAD) | Rectangles/strips only |
-| STEP 3D unfolding | Ply flattening is draping, done in CAD (Fusion, SolidWorks, CATIA CPD, Fibersim) | Drop |
+| STEP 3D unfolding | Saves the unfold and DXF export in CAD. Faces curved in two directions need draping | Done for faces that bend one way (see Phase 3); draping later |
 | Lead-in/lead-out, bridges, micro-joints, vaporization | Thermal-cutting features | Drop |
 | Optimized cut sequence | Useful for knife travel | Adapt for knife cutting (§5.6) |
 | NC post-processors (Amada, Bystronic…) | Need *knife cutter / plotter* formats instead | Adapt: DXF, HPGL/PLT, G-code, configurable templates |
@@ -289,7 +313,7 @@ Export is blocked otherwise.
 - **Defect zones (P2):** mark regions on the roll to avoid (wrinkles, splices, resin-starved areas). See §7.
 
 ### 5.4 Nesting job — P0
-- A job uses one material and one roll width. Several materials mean several jobs, which can be batched.
+- A nest uses one material and one roll width. A project with several materials has one nest for each.
 - Parts list: ply shapes, each with its angle variants (angle, quantity, ply IDs, kit/layup position), a cosmetic flag, and an optional priority.
 - **Set multiplier:** "cut 4 complete layups" multiplies all quantities.
 - **One continuous strip:** the whole job is one strip on the endless roll. Splitting the output into segments is only needed if the cutter's software limits file length (P2, if ever).
@@ -406,11 +430,12 @@ PlyShape  { id, name, part_no, source{file, layer_map, mirrored_on_import}, sign
             geom_exact, geom_nest,
             ref_axis_deg?, ref_origin: Manual|FromLayer|Bulk, ref_confirmed: bool,
             cosmetic: bool, variants[] }
-Variant   { ply_angle_deg, qty, ply_ids[], kit_id?, layup_seq?, priority? }
+Variant   { ply_angle_deg, qty, ply_ids[], kit_id?, material?, priority? }
+Layup     { kit_id?, steps[{ply, angle, material?, note} | {instruction}], confirmed, notes }
 Material  { name, kind: UD | Twill{warp_weft_interchangeable}, roll_width,
             edge_trim{left,right,lead}, spacing, angle_tolerance, cost_per_m2 }
 Roll      { id, material, batch, remaining_length }
-Job       { material, roll?, variant_qtys, set_multiplier, mode: Global|KitGrouped{n},
+Job       { material, roll?, more_materials[{material, roll?}], variant_qtys, set_multiplier, mode: Global|KitGrouped{n},
             time_budget, seed }
 Solution  { placements[{shape, variant, instance, rotation, x, y}], used_length,
             utilization, verify_report, cut_sequence? }
@@ -422,7 +447,7 @@ Solution  { placements[{shape, variant, instance, rotation, x, y}], used_length,
 
 Confirmed from the jagua-rs 1.0 release notes and the sparrow README:
 - **Items with holes are rejected.** We nest the outer outline; holes stay in the cut output, and plies placed in them beforehand travel with their host.
-- **One global minimum separation per instance.** This is fine because one job = one material = one spacing.
+- **One global minimum separation per instance.** This is fine because one nest = one material = one spacing.
 - **sparrow does strip packing only.** It has no bin packing, and jagua-rs 1.0 removed multi-strip support. Remnant sheets (bin packing) need our own optimizer on top of jagua-rs, or a sequential workaround.
 - **Strip packing places end to end**, which makes the kit-grouped mode easy.
 - **Endless roll = plain strip packing.** A conveyor cutter takes the roll as one continuous strip, which is exactly sparrow's model. No frame splitting is needed.
