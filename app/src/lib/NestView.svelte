@@ -20,6 +20,7 @@
     onunbook,
     onedit,
     onundoedit,
+    onlayup,
     keys = true,
   }: {
     view: AppView;
@@ -42,6 +43,8 @@
     /** A hand edit of the result; false when it was refused. */
     onedit: (e: Edit) => Promise<boolean>;
     onundoedit: (redo: boolean) => void;
+    /** Opens the Layup view. */
+    onlayup: () => void;
     /** Keyboard shortcuts are active (no dialog open). */
     keys?: boolean;
   } = $props();
@@ -191,9 +194,12 @@
     e.preventDefault();
   }
 
-  const exportBlock = $derived(
+  const nestBlock = $derived(
     !result ? "Nothing nested yet" : !result.fresh ? "Out of date: nest again first" : !result.summary.verification.ok ? "Failed verification" : null,
   );
+  // The plybook needs every kit's layup order confirmed.
+  const openLayups = $derived(job.plybook ? view.layups.filter((l) => l.status !== "ok") : []);
+  const exportBlock = $derived(nestBlock ?? (openLayups.length ? `The plybook needs a confirmed layup order (${openLayups.map((l) => (l.kit == null ? "no kit" : `kit ${l.kit}`)).join(", ")})` : null));
 </script>
 
 <svelte:window {onkeydown} />
@@ -480,18 +486,28 @@
           </div>
         {/if}
       </div>
+      <div class="tpl">
+        <span class="lbl">Plybook</span>
+        <div class="seg">
+          <button class:on={!job.plybook} onclick={() => job.plybook && onjob({ ...job, plybook: false })}>Off</button>
+          <button class:on={!!job.plybook} onclick={() => !job.plybook && onjob({ ...job, plybook: true })} title="Layup sheets with cut numbers and a drawing of every ply in layup order"
+            >plybook.pdf</button
+          >
+        </div>
+        {#if openLayups.length}<button class="link" onclick={onlayup}>Check the layup order</button>{/if}
+      </div>
       <button class="primary big" onclick={onexport} disabled={!!exportBlock} title={exportBlock ?? "Write the cut files, report.pdf and labels.csv"}>Export cut files…</button>
       {#if exportBlock}<p class="hint">{exportBlock}.</p>{:else}<p class="hint">
           Writes layout.dxf (CUT, MARK, LABEL, ROLL layers), report.pdf (numbers, layout, kit checklist), labels.csv for label printers, plies.csv, layout.svg and
           report.json{#if paper}, and templates.pdf: the layout at true size on {paperName(paper)}, to print at 100% and tape together{/if}{#if drawings}. Also a DXF of
-            every ply at every angle {drawings.turn === "as-cut" ? "turned as cut" : "as drawn"}, {drawings.files === "per-ply" ? "one file per ply in ply-drawings/" : "all in ply-drawings.dxf"}{/if}.
+            every ply at every angle {drawings.turn === "as-cut" ? "turned as cut" : "as drawn"}, {drawings.files === "per-ply" ? "one file per ply in ply-drawings/" : "all in ply-drawings.dxf"}{/if}{#if job.plybook}. Also plybook.pdf: layup sheets and a drawing of every ply in layup order{/if}.
         </p>{/if}
       {#if booking}
         <div class="booking">
           Booked {booking.usage.length_m.toFixed(2)} m on roll <b>{booking.roll.id}</b> ({booking.usage.date}).
           <button class="link" onclick={onunbook}>Take back</button>
         </div>
-      {:else if !exportBlock && jobRoll && mat && jobRoll.material === mat.name}
+      {:else if !nestBlock && jobRoll && mat && jobRoll.material === mat.name}
         <button class="big" onclick={onbook} disabled={short} title={short ? "The roll is too short for this nest" : "Once the job is cut"}
           >Book {(result.used_length / 1000).toFixed(2)} m on roll {jobRoll.id}</button
         >

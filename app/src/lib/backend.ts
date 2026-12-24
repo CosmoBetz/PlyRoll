@@ -2,7 +2,7 @@
 // implementation calls Rust commands; the mock lets the editor run in a
 // plain browser (npm run dev) with real demo data.
 
-import type { AppView, Edit, ImportReport, ImportSettings, JobSettings, LibraryView, Material, NestDone, NestProgress, NestStarted, RefPick, Roll, RollsView, SourceFile, Split, Variant } from "./types";
+import type { AppView, Edit, ImportReport, ImportSettings, JobSettings, LayupStep, LibraryView, Material, NestDone, NestProgress, NestStarted, RefPick, Roll, RollsView, SourceFile, Split, Variant } from "./types";
 
 export interface Backend {
   readonly kind: "tauri" | "mock";
@@ -26,6 +26,10 @@ export interface Backend {
   setMirrored(ids: number[], on: boolean): Promise<AppView>;
   rename(id: number, name: string): Promise<AppView>;
   remove(ids: number[]): Promise<AppView>;
+  /** Saves the order and notes of one kit (null = plies without a kit). */
+  setLayup(kit: string | null, steps: LayupStep[], notes: string): Promise<AppView>;
+  /** Accepts a kit's order as listed now, or takes that back. */
+  confirmLayup(kit: string | null, on: boolean): Promise<AppView>;
   undo(): Promise<AppView>;
   redo(): Promise<AppView>;
   setJob(job: JobSettings): Promise<AppView>;

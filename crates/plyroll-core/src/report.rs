@@ -86,6 +86,8 @@ pub struct OutputOptions {
     pub templates: Option<Paper>,
     /// Write a DXF drawing of every ply at every angle.
     pub ply_drawings: Option<crate::drawings::PlyDrawings>,
+    /// Write plybook.pdf from these layup orders (`Project::plybook`).
+    pub plybook: Option<crate::layup::Plybook>,
 }
 
 /// Today as "2026-11-21" (UTC).
@@ -184,9 +186,9 @@ impl KitGroup {
     }
 }
 
-/// Plies grouped by kit, for picking. The model has no layup sequence, so kits
-/// and rows follow the project's order (shape, then angle); plies without a
-/// kit come last.
+/// Plies grouped by kit, for picking. Kits and rows follow the project's order
+/// (shape, then angle), not the layup order, which is in the plybook; plies
+/// without a kit come last.
 pub fn checklist(plies: &[PlyShape], layout: &Layout) -> Vec<KitGroup> {
     let mut rows: Vec<((usize, usize), ChecklistRow)> = Vec::new();
     for c in cut_plies(plies, layout) {
@@ -241,10 +243,9 @@ pub fn write_label_csv(path: &Path, plies: &[PlyShape], layout: &Layout, meta: &
 }
 
 /// Writes report.json and layout.svg always; layout.dxf, plies.csv,
-/// report.pdf, labels.csv and (when asked for) templates.pdf and the ply
-/// drawings only when
-/// verification passed, removing any of them left from an earlier export.
-/// Returns the files written.
+/// report.pdf, labels.csv and (when asked for) templates.pdf, the ply
+/// drawings and plybook.pdf only when verification passed, removing any of
+/// them left from an earlier export. Returns the files written.
 #[allow(clippy::too_many_arguments)]
 pub fn write_outputs(
     dir: &Path,
@@ -313,6 +314,11 @@ pub fn write_outputs(
         if let Some(d) = &opts.ply_drawings {
             written.extend(crate::drawings::write(dir, plies, d)?);
         }
+        if let Some(book) = &opts.plybook {
+            let f = dir.join(crate::plybook::FILE);
+            std::fs::write(&f, crate::plybook::plybook_pdf(book, plies, layout, run, meta)).with_context(|| format!("cannot write {}", f.display()))?;
+            written.push(f);
+        }
     }
     // A file from an earlier export that was not written this time would
     // describe another layout: remove it, so a folder never mixes two nests.
@@ -321,7 +327,7 @@ pub fn write_outputs(
         crate::drawings::clear(&folder)?;
         let _ = std::fs::remove_dir(&folder); // only goes when empty
     }
-    for name in ["layout.dxf", "plies.csv", "report.pdf", "labels.csv", "templates.pdf", crate::drawings::ONE_FILE] {
+    for name in ["layout.dxf", "plies.csv", "report.pdf", "labels.csv", "templates.pdf", crate::drawings::ONE_FILE, crate::plybook::FILE] {
         let f = dir.join(name);
         if !written.contains(&f) {
             match std::fs::remove_file(&f) {

@@ -251,11 +251,14 @@ pub struct JobSettings {
     /// Also export a DXF of every ply at every angle, for the plybook.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ply_drawings: Option<crate::drawings::PlyDrawings>,
+    /// Also export plybook.pdf; needs a confirmed layup order for every kit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plybook: bool,
 }
 
 impl Default for JobSettings {
     fn default() -> Self {
-        Self { material: None, time_s: 60, sets: 1, grouping: Grouping::Global, roll: None, templates: None, ply_drawings: None }
+        Self { material: None, time_s: 60, sets: 1, grouping: Grouping::Global, roll: None, templates: None, ply_drawings: None, plybook: false }
     }
 }
 
@@ -318,6 +321,9 @@ pub struct Project {
     pub plies: Vec<ProjectPly>,
     #[serde(default)]
     pub job: JobSettings,
+    /// Layup order per kit (see `layup`). Not part of the result fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layups: Vec<crate::layup::Layup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<NestResult>,
 }
@@ -331,6 +337,7 @@ impl Project {
             next_id: 1,
             plies: Vec::new(),
             job: JobSettings::default(),
+            layups: Vec::new(),
             result: None,
         }
     }
@@ -723,7 +730,7 @@ impl Project {
         Ok((plies, warnings))
     }
 
-    fn plies_with_ids(&self) -> Result<(Vec<PlyShape>, Vec<u64>, Vec<String>)> {
+    pub(crate) fn plies_with_ids(&self) -> Result<(Vec<PlyShape>, Vec<u64>, Vec<String>)> {
         let mut out = Vec::new();
         let mut ids = Vec::new();
         let mut warnings = Vec::new();

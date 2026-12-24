@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { createBackend, type Backend } from "./lib/backend";
-  import type { AppView, Edit, ImportReport, ImportSettings, JobSettings, LibraryView, LiveNest, Material, NestDone, Ply, RefPick, Roll, RollsView, SourceFile, Split, Variant } from "./lib/types";
+  import type { AppView, Edit, ImportReport, ImportSettings, JobSettings, LayupStep, LibraryView, LiveNest, Material, NestDone, Ply, RefPick, Roll, RollsView, SourceFile, Split, Variant } from "./lib/types";
   import { angleColor, pickLabel, variantLabel } from "./lib/geo";
   import Editor from "./lib/Editor.svelte";
   import Thumb from "./lib/Thumb.svelte";
   import Inspector from "./lib/Inspector.svelte";
   import NestView from "./lib/NestView.svelte";
+  import LayupView from "./lib/LayupView.svelte";
   import SplitView from "./lib/SplitView.svelte";
   import MaterialDialog from "./lib/MaterialDialog.svelte";
   import RollsDialog from "./lib/RollsDialog.svelte";
@@ -26,7 +27,7 @@
   let toasts = $state<{ id: number; kind: "info" | "error"; text: string }[]>([]);
   let editor = $state<Editor>();
   let toastSeq = 0;
-  let mode = $state<"plies" | "nest">("plies");
+  let mode = $state<"plies" | "nest" | "layup">("plies");
   let library = $state<LibraryView>({ path: "", materials: [], error: null });
   let showMaterials = $state(false);
   let rolls = $state<RollsView>({ path: "", rolls: [], error: null, today: "" });
@@ -224,8 +225,26 @@
     await run(() => backend!.openProject(path), "Project opened");
   }
 
+  // ---- layup order
+  /** The last layup change on its way to the backend, so saving can wait for it. */
+  let layupSave: Promise<unknown> = Promise.resolve();
+  function layupCall(f: () => Promise<AppView>, success?: string): Promise<boolean> {
+    const p = run(f, success);
+    layupSave = p;
+    return p;
+  }
+  const setLayup = (kit: string | null, steps: LayupStep[], notes: string) => layupCall(() => backend!.setLayup(kit, steps, notes));
+  const confirmLayup = (kit: string | null, on: boolean) =>
+    layupCall(() => backend!.confirmLayup(kit, on), on ? `Layup order of ${kit == null ? "the plies without a kit" : `kit ${kit}`} confirmed` : undefined);
+  /** Leaves a layup field being typed in, so its text is kept. */
+  function commitField() {
+    if (mode === "layup") (document.activeElement as HTMLElement | null)?.blur?.();
+  }
+
   async function save(as = false) {
     if (!backend || !view) return;
+    commitField();
+    await layupSave;
     let path: string | null = null;
     if (as || !view.path) {
       path = await backend.pickProjectToSave(`${view.name || "project"}.plyroll`);
@@ -390,8 +409,9 @@
     if (mod) {
       const k = e.key.toLowerCase();
       const map: Record<string, () => void> = {
-        "1": () => (mode = "plies"),
-        "2": () => (mode = "nest"),
+        "1": () => (commitField(), (mode = "plies")),
+        "2": () => (commitField(), (mode = "nest")),
+        "3": () => (mode = "layup"),
         s: () => save(e.shiftKey),
         o: openProject,
         i: () => importFiles(),
@@ -399,7 +419,7 @@
         z: () => (e.shiftKey ? redo() : undo()),
         y: redo,
         a: () => {
-          if (typing) return;
+          if (typing || mode !== "plies") return;
           selection = listed.map((p) => p.id);
         },
       };
@@ -514,6 +534,9 @@
       <button role="tab" aria-selected={mode === "nest"} class:on={mode === "nest"} onclick={() => (mode = "nest")} title="Material, nesting and cut files (⌘2)"
         >Nest{#if live}<span class="pulse" title="Nesting"></span>{:else if view?.result && !view.result.fresh}<span class="stale-dot" title="Result out of date"></span>{/if}</button
       >
+      <button role="tab" aria-selected={mode === "layup"} class:on={mode === "layup"} onclick={() => (mode = "layup")} title="Layup order and plybook (⌘3)"
+        >Layup{#if view?.layups.some((l) => l.status === "check")}<span class="stale-dot" title="A layup order needs a check"></span>{/if}</button
+      >
     </div>
     <div class="group">
       <button onclick={newProject} title="New project (⌘N)">New</button>
@@ -576,8 +599,11 @@
       onunbook={unbookRoll}
       onedit={editResult}
       onundoedit={undoEdit}
+      onlayup={() => (mode = "layup")}
       keys={!showMaterials && !showImport && !showRolls && !showHelp}
     />
+  {:else if mode === "layup"}
+    <LayupView {view} onsave={setLayup} onconfirm={confirmLayup} onjob={setJob} onplies={() => (mode = "plies")} keys={!showMaterials && !showImport && !showRolls && !showHelp} />
   {:else}
     <main>
       <nav class="list">
@@ -698,7 +724,7 @@
         <dt>V, double-click</dt><dd>fit view · wheel zooms · drag pans</dd>
         <dt>⌫</dt><dd>remove selected plies</dd>
         <dt>⌘Z / ⇧⌘Z</dt><dd>undo / redo (in Nest: layout edits first)</dd>
-        <dt>⌘1 / ⌘2</dt><dd>plies / nest</dd>
+        <dt>⌘1 / ⌘2 / ⌘3</dt><dd>plies / nest / layup</dd>
       </dl>
       <h3>Nest: editing the layout</h3>
       <dl>
@@ -709,6 +735,13 @@
         <dt>[ ]</dt><dd>fine turn within the fibre tolerance</dd>
         <dt>L</dt><dd>lock / unlock</dd>
         <dt>Esc</dt><dd>clear the selection</dd>
+      </dl>
+      <h3>Layup</h3>
+      <dl>
+        <dt>drag rows</dt><dd>change the order</dd>
+        <dt>click, ⇧-, ⌘-click</dt><dd>select one / a range / add</dd>
+        <dt>↑ ↓ · ⌥↑ ⌥↓</dt><dd>go to a row · move the selection</dd>
+        <dt>⌫</dt><dd>remove selected instructions</dd>
       </dl>
       <p class="hint">With plies locked on a Mixed nest, <b>Nest the unlocked plies</b> keeps them in place and nests the rest on the roll after the last of them.</p>
       <button onclick={() => (showHelp = false)}>Close</button>
@@ -727,9 +760,12 @@
     height: 100vh;
     display: grid;
     grid-template-rows: auto 1fr;
+    /* A wide header wraps instead of widening the page. */
+    grid-template-columns: minmax(0, 1fr);
   }
   header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding: 8px 12px;

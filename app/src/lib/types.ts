@@ -108,6 +108,29 @@ export interface AppView {
   running: number | null;
   /** Angles wider than the roll with no split yet. */
   too_wide: number;
+  /** Layup order of every kit, checked against the quantities. */
+  layups: LayupState[];
+}
+
+/** One line of a layup (plyroll-core layup.rs): a ply, or work between plies that is not cut from the roll. */
+export type LayupStep = { kind: "ply"; ply: number; angle_deg: number; note?: string } | { kind: "work"; text: string };
+
+export interface LayupItem {
+  step: LayupStep;
+  /** Not in the saved order; added at the end. */
+  added: boolean;
+}
+
+export interface LayupState {
+  kit: string | null;
+  /** "unset": no order saved; "check": not confirmed, or the plies changed since. */
+  status: Status;
+  items: LayupItem[];
+  /** Plies in one set. */
+  plies: number;
+  notes: string;
+  /** What changed since the order was saved. */
+  changes: string[];
 }
 
 export type MaterialKind = "ud" | "twill";
@@ -143,6 +166,8 @@ export interface JobSettings {
   templates?: Paper | null;
   /** Also export a DXF of every ply at every angle, for the plybook (absent = none). */
   ply_drawings?: PlyDrawings | null;
+  /** Also export plybook.pdf; needs a confirmed layup order for every kit. */
+  plybook?: boolean;
 }
 
 /** Ply drawings (plyroll-core drawings.rs): turned as cut (fibre along x) or as drawn in CAD; one file per ply or one file. */

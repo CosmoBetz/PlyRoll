@@ -17,6 +17,7 @@ use plyroll_core::report::{OutputOptions, ReportMeta, RunInfo, summarize, today_
 use plyroll_core::rolls::{RollInfo, load_rolls, result_key};
 use plyroll_core::template::Paper;
 use plyroll_core::kits::{self, Grouping};
+use plyroll_core::layup::{self, LayupStatus};
 use plyroll_nest::{NestOptions, nest_job};
 
 #[derive(Parser)]
@@ -119,6 +120,12 @@ struct OutArgs {
     /// ply-drawings.dxf (one-file). Default: the project's setting, else per-ply.
     #[arg(long, value_enum)]
     ply_drawing_files: Option<DrawingFilesArg>,
+    /// Also write plybook.pdf: layup sheets with cut numbers and a drawing of
+    /// every ply in layup order. Needs a .plyroll project with a confirmed
+    /// layup order for every kit. --plybook false leaves it out. Default: the
+    /// project's setting.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    plybook: Option<bool>,
     /// Roll from the inventory to cut from (its id); its batch goes on the
     /// report and labels. Default: the project's roll.
     #[arg(long)]
@@ -212,6 +219,11 @@ enum Cmd {
         #[command(flatten)]
         extra: OutArgs,
     },
+    /// List the layup order of every kit in a .plyroll project (set in the app).
+    Layup {
+        /// The project.
+        project: PathBuf,
+    },
     /// List the rolls in the inventory.
     Rolls {
         /// Roll inventory (TOML).
@@ -272,10 +284,34 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Cmd::Check { job } => {
-            let (plies, material, _) = prepare(&job)?;
+            let Prepared { plies, material, .. } = prepare(&job)?;
             println!("{} ply shapes, material {} ({:.0} mm roll, {:.0} mm usable)", plies.len(), material.name, material.roll_width, material.usable_width());
             print_ply_table(&plies);
             println!("\nwrote {}", job.out.join("orientation.svg").display());
+            Ok(0)
+        }
+        Cmd::Layup { project } => {
+            let proj = Project::load(&project)?;
+            let states = proj.layup_states();
+            if states.is_empty() {
+                println!("no plies with quantities in {}", project.display());
+            }
+            for s in &states {
+                let status = match s.status {
+                    LayupStatus::Unset => "no order set; listed in project order",
+                    LayupStatus::Check => "NOT CONFIRMED",
+                    LayupStatus::Ok => "confirmed",
+                };
+                let kit = s.kit.as_ref().map_or_else(|| "no kit".to_string(), |k| format!("kit {k}"));
+                println!("{kit}: {} plies, {status}", s.plies);
+                for c in &s.changes {
+                    println!("  changed: {c}");
+                }
+                for l in layup::describe(&proj, s) {
+                    println!("{l}");
+                }
+                println!();
+            }
             Ok(0)
         }
         Cmd::Rolls { file } => {
@@ -307,12 +343,23 @@ fn run() -> Result<i32> {
             if !f.fresh {
                 bail!("the saved nest is out of date ({}). Nest again before exporting.", f.reason.unwrap_or_default());
             }
-            let (meta, opts) = out_options(&project, &extra, Some(&proj.job), &r.layout.material, &result_key(&r.fingerprint, r.run.seed))?;
+            let (meta, mut opts) = out_options(&project, &extra, Some(&proj.job), &r.layout.material, &result_key(&r.fingerprint, r.run.seed))?;
+            if extra.plybook.unwrap_or(proj.job.plybook) {
+                opts.plybook = Some(proj.plybook(&r.plies, &r.ply_ids, &r.layout)?);
+            }
             finish(&out, &r.plies, &r.layout, &r.warnings, &r.run, meta, &opts)
         }
         Cmd::Nest { job, time, seed, workers, early_stop, dump_instance, grouping, extra } => {
-            let (plies, material, warnings) = prepare(&job)?;
-            let saved = is_project(&job.job).then(|| Project::load(&job.job).ok().map(|p| p.job)).flatten();
+            let Prepared { plies, ply_ids, material, warnings, project } = prepare(&job)?;
+            let saved = project.as_ref().map(|p| p.job.clone());
+            let want_book = extra.plybook.unwrap_or(saved.as_ref().is_some_and(|j| j.plybook));
+            if want_book {
+                // Before the solver runs, not after.
+                match &project {
+                    Some(p) => p.layups_confirmed()?,
+                    None => bail!("a plybook needs a layup order, which a job CSV does not have. Make a project with `plyroll convert`, set the order in the app, then nest the project"),
+                }
+            }
             let time = time.or(saved.as_ref().map(|j| j.time_s)).unwrap_or(60);
             let grouping = grouping.map(Grouping::from).or(saved.as_ref().map(|j| j.grouping)).unwrap_or_default();
             print_ply_table(&plies);
@@ -377,7 +424,11 @@ fn run() -> Result<i32> {
                 cancel,
             )?;
             let run = RunInfo { seed, solve_seconds: start.elapsed().as_secs_f64(), stopped: stopped.load(Ordering::SeqCst), edits: 0, kept: 0 };
-            let (meta, opts) = out_options(&job.job, &extra, saved.as_ref(), &material, "")?;
+            let (meta, mut opts) = out_options(&job.job, &extra, saved.as_ref(), &material, "")?;
+            // A nest that failed verification gets no plybook; `finish` reports it.
+            if want_book && let Some(p) = &project && plyroll_core::verify::verify(&plies, &layout).ok {
+                opts.plybook = Some(p.plybook(&plies, &ply_ids, &layout)?);
+            }
             finish(&job.out, &plies, &layout, &warnings, &run, meta, &opts)
         }
     }
@@ -394,10 +445,21 @@ fn library_material(job: &JobArgs, name: &str) -> Result<Material> {
     Ok(material)
 }
 
+/// A job ready to nest.
+struct Prepared {
+    plies: Vec<PlyShape>,
+    /// Project ply id of each entry in `plies` (zeros for a job CSV).
+    ply_ids: Vec<u64>,
+    material: Material,
+    warnings: Vec<String>,
+    /// The project it came from, with any `--auto-split` applied.
+    project: Option<Project>,
+}
+
 /// Loads job + material, writes the orientation preview.
-fn prepare(job: &JobArgs) -> Result<(Vec<PlyShape>, Material, Vec<String>)> {
+fn prepare(job: &JobArgs) -> Result<Prepared> {
     let chosen = job.material.as_deref().map(|n| library_material(job, n)).transpose()?;
-    let (plies, material, warnings) = if is_project(&job.job) {
+    let ready = if is_project(&job.job) {
         // A project brings its own material and number of sets.
         let mut proj = Project::load(&job.job)?;
         if job.auto_split {
@@ -416,7 +478,7 @@ fn prepare(job: &JobArgs) -> Result<(Vec<PlyShape>, Material, Vec<String>)> {
         if proj.job.sets > 1 {
             println!("{} sets: every quantity is multiplied by {}", proj.job.sets, proj.job.sets);
         }
-        (input.plies, input.material, input.warnings)
+        Prepared { plies: input.plies, ply_ids: input.ply_ids, material: input.material, warnings: input.warnings, project: Some(proj) }
     } else {
         let Some(material) = chosen else { bail!("--material is required for a job CSV") };
         let rows = read_job_csv(&job.job)?;
@@ -428,19 +490,19 @@ fn prepare(job: &JobArgs) -> Result<(Vec<PlyShape>, Material, Vec<String>)> {
             }
         }
         let ids = vec![0; loaded.plies.len()];
-        let (plies, _) = plyroll_core::split::expand(&loaded.plies, &ids, &material)?;
+        let (plies, ply_ids) = plyroll_core::split::expand(&loaded.plies, &ids, &material)?;
         let wide = plyroll_core::split::too_wide(&plies, &material);
         if !wide.is_empty() {
             bail!("wider than the roll ({:.0} mm usable); pass --auto-split to split them:\n  {}", material.usable_width(), wide.join("\n  "));
         }
-        (plies, material, loaded.warnings)
+        Prepared { plies, ply_ids, material, warnings: loaded.warnings, project: None }
     };
-    for w in &warnings {
+    for w in &ready.warnings {
         eprintln!("warning: {w}");
     }
     std::fs::create_dir_all(&job.out).with_context(|| format!("cannot create {}", job.out.display()))?;
-    export::write_orientation_preview(&job.out.join("orientation.svg"), &plies)?;
-    Ok((plies, material, warnings))
+    export::write_orientation_preview(&job.out.join("orientation.svg"), &ready.plies)?;
+    Ok(ready)
 }
 
 fn is_project(p: &Path) -> bool {
@@ -480,7 +542,7 @@ fn out_options(job: &Path, extra: &OutArgs, saved: Option<&project::JobSettings>
     let ply_drawings = ply_drawings(extra, saved);
     let explicit = extra.roll.is_some();
     let Some(id) = extra.roll.clone().or(saved.and_then(|j| j.roll.clone())) else {
-        return Ok((ReportMeta::new(name), OutputOptions { templates, ply_drawings }));
+        return Ok((ReportMeta::new(name), OutputOptions { templates, ply_drawings, plybook: None }));
     };
     let path = extra.rolls.clone().unwrap_or_else(|| job.parent().unwrap_or(Path::new(".")).join("rolls.toml"));
     // A roll the project picked but this machine has no inventory for is only a warning.
@@ -489,7 +551,7 @@ fn out_options(job: &Path, extra: &OutArgs, saved: Option<&project::JobSettings>
             return Err(e);
         }
         eprintln!("warning: {e:#}; the report has no roll");
-        Ok((ReportMeta::new(name.clone()), OutputOptions { templates, ply_drawings }))
+        Ok((ReportMeta::new(name.clone()), OutputOptions { templates, ply_drawings, plybook: None }))
     };
     let rolls = match load_rolls(&path) {
         Ok(r) => r,
@@ -506,7 +568,7 @@ fn out_options(job: &Path, extra: &OutArgs, saved: Option<&project::JobSettings>
     if roll.expired(&today) {
         eprintln!("warning: roll '{}' expired on {}", roll.id, roll.expires.as_deref().unwrap_or_default());
     }
-    Ok((ReportMeta::new(name).with_roll(Some(info)), OutputOptions { templates, ply_drawings }))
+    Ok((ReportMeta::new(name).with_roll(Some(info)), OutputOptions { templates, ply_drawings, plybook: None }))
 }
 
 fn finish(out: &Path, plies: &[PlyShape], layout: &plyroll_core::model::Layout, warnings: &[String], run: &RunInfo, meta: ReportMeta, opts: &OutputOptions) -> Result<i32> {

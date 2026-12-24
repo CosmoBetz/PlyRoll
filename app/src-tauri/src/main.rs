@@ -16,6 +16,7 @@ use plyroll_core::report::{OutputOptions, ReportMeta, RunInfo, now_utc, today_ut
 use plyroll_core::rolls::{Roll, RollInfo, Usage, load_rolls, result_key, save_rolls};
 use plyroll_core::view::{LayoutShapes, PlacementView, PlyView, ResultView, layout_shapes, placement_views, project_view, result_view};
 use plyroll_core::kits::LayoutSection;
+use plyroll_core::layup::{LayupState, Step};
 use plyroll_nest::{NestOptions, Progress, nest_after_locked, nest_job};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -208,6 +209,8 @@ struct AppView {
     running: Option<u64>,
     /// Angles wider than the roll that have no split yet.
     too_wide: usize,
+    /// Layup order of every kit, checked against the quantities.
+    layups: Vec<LayupState>,
 }
 
 #[derive(Serialize)]
@@ -270,6 +273,7 @@ fn view(st: &AppState, window: &WebviewWindow) -> AppView {
         nest_ready,
         result: st.result.as_ref().map(|r| result_view(&st.project, r)),
         running: st.run.as_ref().map(|r| r.id),
+        layups: st.project.layup_states(),
     }
 }
 
@@ -403,6 +407,17 @@ fn remove_plies(ids: Vec<u64>, state: Shared, window: WebviewWindow) -> CmdResul
         p.remove(&ids);
         Ok(())
     })
+}
+
+/// Saves the order and notes of one kit (`None` = plies without a kit).
+#[tauri::command]
+fn set_layup(kit: Option<String>, steps: Vec<Step>, notes: String, state: Shared, window: WebviewWindow) -> CmdResult<AppView> {
+    edit(&state, &window, |p| p.set_layup(&kit, steps, &notes))
+}
+
+#[tauri::command]
+fn confirm_layup(kit: Option<String>, on: bool, state: Shared, window: WebviewWindow) -> CmdResult<AppView> {
+    edit(&state, &window, |p| p.confirm_layup(&kit, on))
 }
 
 #[tauri::command]
@@ -809,7 +824,8 @@ fn export_result(dir: String, state: Shared, inv: SharedInv) -> CmdResult<Vec<St
     let inv = inv.lock().unwrap();
     let roll = job_roll(&st, &inv, &r.layout.material.name)?.map(|x| RollInfo::of(x, &result_key(&r.fingerprint, r.run.seed), &today_utc()));
     let meta = ReportMeta::new(job_name(&st)).with_roll(roll);
-    let opts = OutputOptions { templates: st.project.job.templates, ply_drawings: st.project.job.ply_drawings };
+    let plybook = if st.project.job.plybook { Some(st.project.plybook(&r.plies, &r.ply_ids, &r.layout).map_err(err)?) } else { None };
+    let opts = OutputOptions { templates: st.project.job.templates, ply_drawings: st.project.job.ply_drawings, plybook };
     let files = write_outputs(&PathBuf::from(dir), &r.plies, &r.layout, &r.summary, &r.run, &r.warnings, &meta, &opts).map_err(err)?;
     Ok(files.iter().map(|p| p.display().to_string()).collect())
 }
@@ -857,6 +873,8 @@ fn main() {
             set_mirrored,
             rename_ply,
             remove_plies,
+            set_layup,
+            confirm_layup,
             set_job,
             undo,
             redo,

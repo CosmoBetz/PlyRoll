@@ -1,6 +1,14 @@
 # PlyRoll — plan for a free, local 2D nesting tool for prepreg plies
 
-Status: revised 2026-11-22. **Phase 1 (CLI) is built. Phase 2 has the orientation editor, material library, job settings, live nesting, saved results, cut-file export, reports and import settings. Phase 3 has kit-by-kit nesting, roll inventory, 1:1 tiled templates, hand editing of a nest, splitting plies that are wider than the roll, filling holes with other plies and DXF ply drawings for the plybook. Cutter formats (HPGL, G-code, cut sequencing) are deferred: the cutting shop's own software makes the NC code from the DXF.** See the README for usage.
+Status: revised 2026-12-24. **Phase 1 (CLI) is built. Phase 2 has the orientation editor, material library, job settings, live nesting, saved results, cut-file export, reports and import settings. Phase 3 has kit-by-kit nesting, roll inventory, 1:1 tiled templates, hand editing of a nest, splitting plies that are wider than the roll, filling holes with other plies, DXF ply drawings for the plybook, and a layup order with a PDF plybook. Cutter formats (HPGL, G-code, cut sequencing) are deferred: the cutting shop's own software makes the NC code from the DXF.** See the README for usage.
+
+**Phase 3, layup order and PDF plybook:**
+- **Model:** `Project.layups` holds one ordered list per kit, for one set. A step is a ply (project ply id and angle, with an optional note) or an instruction for work that is not cut from the roll. It is outside the result fingerprint, so changing the order never makes a nest out of date.
+- **Checking:** quantities stay the source of truth. `layup::LayupState` compares the saved order with them on every read: extra steps are dropped, missing plies are added at the end and marked new, and either puts the order back to *check*. States are *unset*, *check* and *ok*, like the 0° reference. Only the user confirms an order.
+- **Plybook:** `Project::plybook` ties each step to its cut plies, per set and per piece of a split ply. It is refused when a kit is not confirmed, or unless every cut ply belongs to exactly one step. The CLI checks the orders before it starts the solver.
+- **plybook.pdf:** per kit a layup sheet for each set (tick box, cut number, position, note, sign-off), then a drawing of each ply in order. Drawings use the as-cut geometry turned so 0° runs left to right. This assumes the reader wants the face that is up on the cutter (§9, question 2). Flat drawings hold no position on the tool, so none is shown.
+- **App:** a Layup view (⌘3) with dragging, keyboard moves, notes and instructions, and a plybook switch there and above Export. **CLI:** `--plybook`, and `plyroll layup` to list the orders.
+- **Not done:** several materials in one project, step numbers on labels or in the cut DXF, and ply positions on the tool (that needs the 3D part).
 
 **Phase 3, ply drawings for the plybook (§5.6):**
 - **What:** a DXF of every ply at every angle it is cut at (one per shape and angle; copies and kits add none, a split ply comes as its pieces), with the `CUT`, `MARK` and `LABEL` layers of layout.dxf, the fibre line and a caption (`rib +45°`).
@@ -73,7 +81,7 @@ Status: revised 2026-11-22. **Phase 1 (CLI) is built. Phase 2 has the orientatio
 - **report.pdf** (A4 landscape, written with `pdf-writer`, base fonts only, nothing embedded): material, used length, both utilisations, scrap, cost, verification, solve time; the layout coloured by angle with cut numbers and a position scale, split into stacked strips for long jobs; then a kit checklist with one tick box per ply, its cut number and position on the roll.
 - **labels.csv:** one row per cut ply for label printers (ZPL stays P2).
 - **One cut number everywhere:** `plies.csv` order, `labels.csv`, and the report all use `export::cut_order`.
-- **Differences from §5.7:** the checklist is in project order (kit, shape, angle) because the model has no layup sequence yet. Like the cut files, the report and labels are only written when verification passes. The date is UTC.
+- **Differences from §5.7:** the checklist is in project order (kit, shape, angle) because it is for picking; the layup order came later and is in the plybook. Like the cut files, the report and labels are only written when verification passes. The date is UTC.
 - **Checked:** unit tests for the checklist (every ply once, kits in order, no-kit last), labels.csv against plies.csv, and no report on a failed layout. Reports for the demo (2 pages) and a 5-set job (11.5 m, 220 plies, 4 pages) were read page by page; Ghostscript parses them without errors.
 
 **Phase 2, second part (material library, nesting, results):**
@@ -406,7 +414,8 @@ PlyShape  { id, name, part_no, source{file, layer_map, mirrored_on_import}, sign
             geom_exact, geom_nest,
             ref_axis_deg?, ref_origin: Manual|FromLayer|Bulk, ref_confirmed: bool,
             cosmetic: bool, variants[] }
-Variant   { ply_angle_deg, qty, ply_ids[], kit_id?, layup_seq?, priority? }
+Variant   { ply_angle_deg, qty, ply_ids[], kit_id?, priority? }
+Layup     { kit_id?, steps[{ply, angle, note} | {instruction}], confirmed, notes }
 Material  { name, kind: UD | Twill{warp_weft_interchangeable}, roll_width,
             edge_trim{left,right,lead}, spacing, angle_tolerance, cost_per_m2 }
 Roll      { id, material, batch, remaining_length }

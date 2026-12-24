@@ -3,7 +3,7 @@
 // geometry rules are simplified and nothing is saved.
 
 import type { Backend } from "./backend";
-import type { AppView, Edit, ImportSettings, JobSettings, LayoutShapes, Material, NestDone, NestProgress, Placement, Ply, RefOrigin, RefPick, ResultView, Roll, RollsView } from "./types";
+import type { AppView, Edit, ImportSettings, JobSettings, LayoutShapes, LayupState, LayupStep, Material, NestDone, NestProgress, Placement, Ply, RefOrigin, RefPick, ResultView, Roll, RollsView } from "./types";
 import { longestEdge, normAxis, totalQty } from "./geo";
 import { boxOf, clashes, placedOutline } from "./collide";
 import { autoLines, cutPieces, widthAcross } from "./split";
@@ -67,7 +67,47 @@ const DEMO_ROLLS: Roll[] = [
   { id: "T-12", material: "Twill-200", batch: "TW-4471", remaining_m: 40.0 },
 ];
 
-type Snapshot = { plies: Ply[]; job: JobSettings };
+type Layup = { kit: string | null; steps: LayupStep[]; confirmed: boolean; notes: string };
+type Snapshot = { plies: Ply[]; job: JobSettings; layups: Layup[] };
+
+/** The mock's stand-in for layup.rs: saved orders checked against the quantities. */
+function layupStates(plies: Ply[], layups: Layup[]): LayupState[] {
+  const kits: (string | null)[] = [];
+  for (const v of plies.flatMap((p) => p.variants)) if (v.qty > 0 && !kits.includes(v.kit ?? null)) kits.push(v.kit ?? null);
+  kits.sort((a, b) => Number(a == null) - Number(b == null));
+  return kits.map((kit) => {
+    const left = new Map<string, { ply: number; angle_deg: number; n: number; label: string }>();
+    for (const p of plies)
+      for (const v of p.variants) {
+        if (v.qty <= 0 || (v.kit ?? null) !== kit) continue;
+        const k = `${p.id}|${v.angle_deg}`;
+        const d = left.get(k) ?? { ply: p.id, angle_deg: v.angle_deg, n: 0, label: `${p.name} ${v.angle_deg}°` };
+        d.n += v.qty;
+        left.set(k, d);
+      }
+    const count = [...left.values()].reduce((s, d) => s + d.n, 0);
+    const saved = layups.find((l) => l.kit === kit);
+    const items: LayupState["items"] = [];
+    const changes: string[] = [];
+    for (const step of saved?.steps ?? []) {
+      if (step.kind === "ply") {
+        const d = left.get(`${step.ply}|${step.angle_deg}`);
+        if (!d || d.n === 0) {
+          changes.push(`${plies.find((p) => p.id === step.ply)?.name ?? "a removed ply"} ${step.angle_deg}° ×1 removed`);
+          continue;
+        }
+        d.n--;
+      }
+      items.push({ step, added: false });
+    }
+    for (const d of left.values()) {
+      if (saved && d.n) changes.push(`${d.label} ×${d.n} added at the end`);
+      for (; d.n > 0; d.n--) items.push({ step: { kind: "ply", ply: d.ply, angle_deg: d.angle_deg }, added: !!saved });
+    }
+    const status = !saved ? "unset" : saved.confirmed && !changes.length ? "ok" : "check";
+    return { kit, status, items, plies: count, notes: saved?.notes ?? "", changes };
+  });
+}
 
 const area = (pts: [number, number][]) => Math.abs(pts.reduce((s, p, i) => s + p[0] * pts[(i + 1) % pts.length][1] - pts[(i + 1) % pts.length][0] * p[1], 0) / 2);
 
@@ -115,6 +155,7 @@ export function createMockBackend(): Backend {
   let plies: Ply[] = structuredClone(demo as unknown as Ply[]);
   let job: JobSettings = { material: null, time_s: 30, sets: 1, grouping: "global" };
   let importSettings: ImportSettings = { units: "auto", join_tol: 0.01, gap_tol: 0.1, curve_tol: 0.01 };
+  let layups: Layup[] = [];
   let undo: Snapshot[] = [];
   let redo: Snapshot[] = [];
   let dirty = false;
@@ -179,9 +220,10 @@ export function createMockBackend(): Backend {
       nest_ready,
       result: result ? { ...structuredClone(result), fresh, stale_reason: fresh ? null : "plies, quantities, sets or material changed since this nest" } : null,
       running: running?.id ?? null,
+      layups: structuredClone(layupStates(plies, layups)),
     };
   };
-  const snapshot = (): Snapshot => structuredClone({ plies, job });
+  const snapshot = (): Snapshot => structuredClone({ plies, job, layups });
   type Result = Omit<ResultView, "fresh" | "stale_reason">;
   const snap = (r: Result): EditSnap => structuredClone({ placements: r.placements, locked: r.locked, edits: r.run.edits, used: r.used_length });
   const editable = (): Result => {
@@ -240,6 +282,7 @@ export function createMockBackend(): Backend {
       result = null;
       job = { material: null, time_s: 30, sets: 1, grouping: "global" };
       plies = [];
+      layups = [];
       undo = [];
       redo = [];
       dirty = false;
@@ -345,11 +388,33 @@ export function createMockBackend(): Backend {
       dirty = true;
       return view();
     },
+    setLayup: async (kit, steps, notes) => {
+      const old = layupStates(plies, layups).find((l) => l.kit === kit);
+      if (!old) throw "there are no plies to lay up in this kit";
+      const bare = (s: LayupStep) => (s.kind === "ply" ? `${s.ply}|${s.angle_deg}` : `work ${s.text}`);
+      const pliesOf = (l: LayupStep[]) => l.filter((s) => s.kind === "ply").map(bare).sort().join();
+      if (pliesOf(steps) !== pliesOf(old.items.map((i) => i.step))) throw "the order does not hold exactly the plies of this kit";
+      undo.push(snapshot());
+      redo = [];
+      dirty = true;
+      const same = old.status === "ok" && steps.map(bare).join() === old.items.map((i) => bare(i.step)).join();
+      layups = [...layups.filter((l) => l.kit !== kit), { kit, steps: structuredClone(steps), confirmed: same, notes: notes.trim() }];
+      return view();
+    },
+    confirmLayup: async (kit, on) => {
+      const old = layupStates(plies, layups).find((l) => l.kit === kit);
+      if (!old) throw "there are no plies to lay up in this kit";
+      undo.push(snapshot());
+      redo = [];
+      dirty = true;
+      layups = [...layups.filter((l) => l.kit !== kit), { kit, steps: structuredClone(old.items.map((i) => i.step)), confirmed: on, notes: old.notes }];
+      return view();
+    },
     undo: async () => {
       const prev = undo.pop();
       if (prev) {
         redo.push(snapshot());
-        ({ plies, job } = prev);
+        ({ plies, job, layups } = prev);
         dirty = true;
       }
       return view();
@@ -358,7 +423,7 @@ export function createMockBackend(): Backend {
       const next = redo.pop();
       if (next) {
         undo.push(snapshot());
-        ({ plies, job } = next);
+        ({ plies, job, layups } = next);
         dirty = true;
       }
       return view();
