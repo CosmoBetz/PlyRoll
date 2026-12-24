@@ -5,10 +5,12 @@
   let {
     active,
     selected,
+    materials = [],
     pointsMode,
     onpick,
     ontogglepoints,
     onvariants,
+    onmaterial,
     onsplit,
     splitting = null,
     oncosmetic,
@@ -18,10 +20,14 @@
   }: {
     active: Ply;
     selected: Ply[];
+    /** Names of the project's materials, the first one first. */
+    materials?: string[];
     pointsMode: boolean;
     onpick: (pick: RefPick) => void;
     ontogglepoints: () => void;
     onvariants: (vs: Variant[]) => void;
+    /** Cuts every angle of the selected plies from this material. */
+    onmaterial: (name: string) => void;
     /** Opens the split view for angle `i` of the active ply. */
     onsplit: (i: number) => void;
     /** Angle whose split view is open. */
@@ -37,7 +43,7 @@
   const someCosmetic = $derived(selected.some((p) => p.cosmetic));
   const allMirrored = $derived(selected.every((p) => p.mirrored));
   const someMirrored = $derived(selected.some((p) => p.mirrored));
-  const key = (vs: Variant[]) => JSON.stringify(vs.map((v) => [v.angle_deg, v.qty, v.kit ?? ""]));
+  const key = (vs: Variant[]) => JSON.stringify(vs.map((v) => [v.angle_deg, v.qty, v.kit ?? "", v.material ?? ""]));
   const variantsDiffer = $derived(multi && selected.some((p) => key(p.variants) !== key(active.variants)));
   const anyLayer = $derived(selected.some((p) => p.layer_ref_deg != null));
   const toConfirm = $derived(selected.filter((p) => p.status === "check").length);
@@ -67,18 +73,35 @@
     else angleText = shownAngle;
   }
 
+  // Angles are cut from the first material unless they name another.
+  const matOf = (v: Variant) => v.material ?? materials[0] ?? "";
+  const several = $derived(materials.length > 1);
+  const usedMaterials = $derived([...new Set(selected.flatMap((p) => p.variants).map(matOf))]);
+
   // Variant editing works on a copy of the active ply's list; every change is sent.
   function update(f: (vs: Variant[]) => Variant[]) {
     onvariants(f(active.variants.map((v) => ({ ...v }))));
   }
   function addAngle(angle: number, qty = 1) {
     update((vs) => {
-      const hit = vs.find((v) => v.angle_deg === angle);
+      // Another material makes it another ply: only count up a row on the same one.
+      const last = vs[vs.length - 1];
+      const hit = vs.find((v) => v.angle_deg === angle && (v.material ?? null) === (last?.material ?? null));
       if (hit) hit.qty += qty;
-      else vs.push({ angle_deg: angle, qty, kit: vs[vs.length - 1]?.kit ?? null });
+      else vs.push({ angle_deg: angle, qty, kit: last?.kit ?? null, material: last?.material ?? null });
       return vs;
     });
   }
+  /** Four angles on the first row's material; rows on other materials stay. */
+  function quasiIso() {
+    update((vs) => {
+      const mat = vs[0]?.material ?? null;
+      const on = vs.filter((v) => (v.material ?? null) === mat);
+      const rest = vs.filter((v) => (v.material ?? null) !== mat);
+      return [...[0, 45, -45, 90].map((a) => ({ angle_deg: a, qty: isoQty, kit: vs[0]?.kit ?? null, material: mat, split: on.find((v) => v.angle_deg === a)?.split ?? null })), ...rest];
+    });
+  }
+  const setMaterial = (i: number, name: string) => update((vs) => ((vs[i].material = name), vs));
   function setField(i: number, field: "angle_deg" | "qty" | "kit", raw: string) {
     update((vs) => {
       const v = vs[i];
@@ -179,6 +202,15 @@
     {#if active.variants.length === 0}
       <p class="hint">No angles yet. Add the orientations this ply is cut at.</p>
     {:else}
+      {#if several}
+        <label class="mat-all"
+          >All angles from
+          <select value={usedMaterials.length === 1 ? usedMaterials[0] : ""} onchange={(e) => onmaterial(e.currentTarget.value)}>
+            {#if usedMaterials.length !== 1}<option value="" disabled>several materials</option>{/if}
+            {#each materials as m (m)}<option value={m}>{m}</option>{/each}
+          </select></label
+        >
+      {/if}
       <table class="variants">
         <thead><tr><th>Angle</th><th>Qty</th><th>Kit</th>{#if !multi && hasFit}<th title="Width across the roll; split angles that are too wide">Roll</th>{/if}<th></th></tr></thead>
         <tbody>
@@ -211,6 +243,15 @@
               {/if}
               <td><button class="icon" title="Remove" onclick={() => update((vs) => vs.filter((_, j) => j !== i))}>×</button></td>
             </tr>
+            {#if several}
+              <tr class="mat">
+                <td colspan="5">
+                  <select value={matOf(v)} onchange={(e) => setMaterial(i, e.currentTarget.value)} aria-label="Material of this angle">
+                    {#each materials as m (m)}<option value={m}>{m}</option>{/each}
+                  </select>
+                </td>
+              </tr>
+            {/if}
           {/each}
         </tbody>
       </table>
@@ -223,12 +264,7 @@
       <button onclick={() => addAngle(90)}>90°</button>
     </div>
     <div class="quick">
-      <button
-        onclick={() =>
-          update((vs) => [0, 45, -45, 90].map((a) => ({ angle_deg: a, qty: isoQty, kit: active.variants[0]?.kit ?? null, split: vs.find((v) => v.angle_deg === a)?.split ?? null })))}
-      >
-        Quasi-iso set
-      </button>
+      <button onclick={quasiIso} title={several ? "0°, +45°, −45° and 90° on the first row's material; rows on other materials stay" : "0°, +45°, −45° and 90°"}>Quasi-iso set</button>
       <label class="iso">× <input type="number" min="1" bind:value={isoQty} aria-label="Quasi-iso quantity per angle" /></label>
     </div>
     <p class="hint">Ply angle is measured from the 0° reference, counter-clockwise positive, seen on the side facing up on the roll.</p>
@@ -395,6 +431,30 @@
   .variants input {
     width: 100%;
     min-width: 0;
+  }
+  .mat td {
+    padding: 0 3px 8px 18px;
+  }
+  .mat select,
+  .mat-all select {
+    width: 100%;
+    min-width: 0;
+    font: inherit;
+    font-size: 12px;
+    padding: 2px 4px;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong);
+    background: var(--field);
+    color: var(--ink);
+  }
+  .mat-all {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+    font-size: 12px;
+    color: var(--muted);
   }
   .variants td:nth-child(2) {
     width: 54px;

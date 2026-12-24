@@ -3,9 +3,10 @@
 use plyroll_core::export::{cut_order, placed_path};
 use plyroll_core::geom::{BBox, FlattenMode};
 use plyroll_core::job::{load_materials, read_job_csv};
-use plyroll_core::layup::{BookStep, LayupState, LayupStatus, Step};
+use plyroll_core::layup::{BookNest, BookStep, LayupState, LayupStatus, Step};
 use plyroll_core::model::{Layout, Material, Placement, PlyShape, Variant};
 use plyroll_core::project::{JobSettings, NestResult, Project, RefPick};
+use plyroll_core::plybook::PrintNest;
 use plyroll_core::report::{OutputOptions, ReportMeta, RunInfo, write_outputs};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -195,7 +196,7 @@ fn the_order_never_makes_a_nest_out_of_date_and_is_saved() {
 /// (once split, once not), plies without a kit, and a mirrored ply.
 fn awkward() -> Project {
     let mut p = project(Material { roll_width: 250.0, ..ud() }, 2);
-    let v = |angle_deg, qty, kit: Option<&str>| Variant { angle_deg, qty, kit: kit.map(Into::into), split: None };
+    let v = |angle_deg, qty, kit: Option<&str>| Variant { angle_deg, qty, kit: kit.map(Into::into), split: None, material: None };
     let (rib, gusset, patch) = (p.plies[0].id, p.plies[1].id, p.plies[3].id);
     p.set_variants(&[rib], &[v(0.0, 2, Some("A")), v(45.0, 1, Some("A")), v(0.0, 1, Some("B")), v(0.0, 3, Some("A"))]).unwrap();
     p.set_variants(&[gusset], &[v(0.0, 1, None), v(0.0, 0, Some("A")), v(90.0, 2, None)]).unwrap();
@@ -218,9 +219,9 @@ fn the_plybook_names_every_cut_ply_once() {
         p.set_layup(&s.kit, order, "").unwrap();
     }
     let r = nested(&p);
-    assert!(p.plybook(&r.plies, &r.ply_ids, &r.layout).unwrap_err().to_string().contains("not confirmed"));
+    assert!(p.plybook(&[(&r).into()]).unwrap_err().to_string().contains("not confirmed"));
     confirm_all(&mut p);
-    let book = p.plybook(&r.plies, &r.ply_ids, &r.layout).unwrap();
+    let book = p.plybook(&[(&r).into()]).unwrap();
     assert_eq!(book.sets, 2);
     assert_eq!(book.kits.iter().map(|k| k.kit.as_deref()).collect::<Vec<_>>(), [Some("A"), Some("B"), None]);
 
@@ -271,14 +272,14 @@ fn the_plybook_names_every_cut_ply_once() {
     // A nest that does not match the project is refused, never printed.
     let mut short = r.layout.clone();
     short.placements.pop();
-    assert!(p.plybook(&r.plies, &r.ply_ids, &short).is_err());
+    assert!(p.plybook(&[BookNest { layout: &short, ..BookNest::from(&r) }]).is_err());
     let mut q = p.clone();
     q.job.sets = 1;
-    assert!(q.plybook(&r.plies, &r.ply_ids, &r.layout).is_err());
+    assert!(q.plybook(&[(&r).into()]).is_err());
     let mut wrong = r.ply_ids.clone();
     wrong[0] = *r.ply_ids.last().unwrap();
     assert_ne!(wrong, r.ply_ids);
-    assert!(p.plybook(&r.plies, &wrong, &r.layout).is_err());
+    assert!(p.plybook(&[BookNest { ply_ids: &wrong, ..BookNest::from(&r) }]).is_err());
 }
 
 #[test]
@@ -289,7 +290,7 @@ fn the_plybook_is_exported_with_the_cut_files_and_removed_with_them() {
     assert!(r.summary.verification.ok, "{:?}", r.summary.verification.issues);
     let dir = tmp("export");
     let meta = ReportMeta { job: "Demo ü".into(), date: "2026-12-24 10:00 UTC".into(), roll: None };
-    let book = p.plybook(&r.plies, &r.ply_ids, &r.layout).unwrap();
+    let book = p.plybook(&[(&r).into()]).unwrap();
     let write = |opts: &OutputOptions, summary| write_outputs(&dir, &r.plies, &r.layout, summary, &r.run, &[], &meta, opts).unwrap();
     let with = OutputOptions { plybook: Some(book), ..Default::default() };
     let f = dir.join("plybook.pdf");
@@ -307,8 +308,8 @@ fn the_plybook_is_exported_with_the_cut_files_and_removed_with_them() {
     let order = steps(&state(&long, &kit("A")));
     long.set_layup(&kit("A"), order, &notes).unwrap();
     let count = |q: &Project| {
-        let book = q.plybook(&r.plies, &r.ply_ids, &r.layout).unwrap();
-        let pdf = plyroll_core::plybook::plybook_pdf(&book, &r.plies, &r.layout, &r.run, &meta);
+        let book = q.plybook(&[(&r).into()]).unwrap();
+        let pdf = plyroll_core::plybook::plybook_pdf(&book, &[PrintNest { plies: &r.plies, layout: &r.layout, run: &r.run, meta: &meta }]);
         pdf.windows(pat.len() + 1).filter(|w| &w[..pat.len()] == pat && w[pat.len()] != b's').count()
     };
     assert!(count(&long) >= count(&p) + 2, "one more page at least on each set's sheet");
@@ -330,7 +331,7 @@ fn json_for_the_app() {
     let mut p = project(ud(), 1);
     let id = p.plies[0].id;
     p.remove(&p.plies.iter().map(|x| x.id).filter(|&x| x != id).collect::<Vec<_>>());
-    p.set_variants(&[id], &[Variant { angle_deg: 45.0, qty: 1, kit: None, split: None }]).unwrap();
+    p.set_variants(&[id], &[Variant { angle_deg: 45.0, qty: 1, kit: None, split: None, material: None }]).unwrap();
     let sent = r#"[{"kind":"work","text":"Film"},{"kind":"ply","ply":ID,"angle_deg":45,"note":"n"}]"#.replace("ID", &id.to_string());
     p.set_layup(&None, serde_json::from_str(&sent).unwrap(), "x").unwrap();
     let v = serde_json::to_value(p.layup_states()).unwrap();

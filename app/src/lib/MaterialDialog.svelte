@@ -7,19 +7,26 @@
   let {
     library,
     current,
+    names,
     onsave,
     ondelete,
     onimport,
     onuse,
+    onadd,
     onclose,
   }: {
     library: LibraryView;
-    /** Name of the project's material, to preselect it. */
+    /** Name of the project material in view, to preselect it. */
     current: string | null;
+    /** Every material of the project. */
+    names: string[];
     onsave: (original: string | null, m: Material) => Promise<boolean>;
     ondelete: (name: string) => Promise<boolean>;
     onimport: () => void;
+    /** Puts it in place of `current`, or updates the project's copy of it. */
     onuse: (m: Material) => void;
+    /** Adds it to the project's materials. */
+    onadd: (m: Material) => void;
     onclose: () => void;
   } = $props();
 
@@ -93,7 +100,7 @@
         {#each library.materials as m (m.name)}
           <button class:on={m.name === original} onclick={() => edit(m)}>
             <b>{m.name}</b>
-            <span>{m.kind === "ud" ? "UD" : "Twill"} · {m.roll_width} mm{m.name === current ? " · in project" : ""}</span>
+            <span>{m.kind === "ud" ? "UD" : "Twill"} · {m.roll_width} mm{names.includes(m.name) ? " · in project" : ""}</span>
           </button>
         {:else}
           <p class="hint">No materials yet. Fill in the form to add your first one, or import a materials.toml.</p>
@@ -147,8 +154,16 @@
           {#if original}<button type="button" class="danger" onclick={remove}>Delete</button>{/if}
           <span class="spacer"></span>
           <button type="submit" disabled={!changed || !form.name.trim()}>{original ? "Save changes" : "Add material"}</button>
-          <button type="button" class="primary" disabled={changed || !original} onclick={() => saved && onuse(saved)} title={changed ? "Save first" : "Use this material for the project"}
-            >Use for project</button
+          {#if names.length && original && !names.includes(original)}
+            <button type="button" disabled={changed} onclick={() => saved && onadd(saved)} title={changed ? "Save first" : "Cut some of the plies from this material too"}>Add to project</button>
+          {/if}
+          <button
+            type="button"
+            class="primary"
+            disabled={changed || !original}
+            onclick={() => saved && onuse(saved)}
+            title={changed ? "Save first" : original && names.includes(original) ? "Update the project's copy of this material" : "Use this material for the project"}
+            >{names.length > 1 && original && !names.includes(original) ? `Use instead of ${current}` : "Use for project"}</button
           >
         </div>
       </form>

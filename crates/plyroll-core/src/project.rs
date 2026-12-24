@@ -16,6 +16,7 @@ use crate::import::{ImportOptions, UnitsOverride, import_dxf, units_scale};
 use crate::job::{RefSpec, make_names_unique, resolve_ref};
 use crate::job::validate_material;
 use crate::kits::Grouping;
+use crate::materials::ExtraMaterial;
 use crate::model::{Layout, Material, PlyShape, RefOrigin, Shape, Variant};
 use crate::report::{RunInfo, Summary};
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path as FsPath, PathBuf};
 
-pub const PROJECT_VERSION: u32 = 1;
+/// Newest project version this PlyRoll reads. A project is saved as version 1
+/// unless it has several materials: an older PlyRoll does not know them and
+/// would cut every ply from the first one, so it must refuse the file.
+pub const PROJECT_VERSION: u32 = 2;
 pub const EXTENSION: &str = "plyroll";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -235,13 +239,16 @@ pub struct JobSettings {
     /// Copy of the chosen library material, so the project nests the same
     /// way later even if the library changes.
     pub material: Option<Material>,
-    /// Optimisation time, seconds.
+    /// Materials after the first (see `materials`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_materials: Vec<ExtraMaterial>,
+    /// Optimisation time, seconds; for each material.
     pub time_s: u64,
     /// Complete layups to cut: every quantity is multiplied by this.
     pub sets: u32,
     /// All plies mixed, or one section of roll per kit.
     pub grouping: Grouping,
-    /// Id of the roll in the inventory the job is cut from. Not part of the
+    /// Id of the roll in the inventory the first material is cut from. Not part of the
     /// result fingerprint: picking a roll does not change the layout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roll: Option<String>,
@@ -258,7 +265,7 @@ pub struct JobSettings {
 
 impl Default for JobSettings {
     fn default() -> Self {
-        Self { material: None, time_s: 60, sets: 1, grouping: Grouping::Global, roll: None, templates: None, ply_drawings: None, plybook: false }
+        Self { material: None, more_materials: Vec::new(), time_s: 60, sets: 1, grouping: Grouping::Global, roll: None, templates: None, ply_drawings: None, plybook: false }
     }
 }
 
@@ -326,6 +333,9 @@ pub struct Project {
     pub layups: Vec<crate::layup::Layup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<NestResult>,
+    /// Results of the other materials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_results: Vec<NestResult>,
 }
 
 impl Project {
@@ -339,6 +349,7 @@ impl Project {
             job: JobSettings::default(),
             layups: Vec::new(),
             result: None,
+            more_results: Vec::new(),
         }
     }
 
@@ -353,11 +364,12 @@ impl Project {
             ply.shape.source_file = canon(&base.join(&ply.shape.source_file));
             p.next_id = p.next_id.max(ply.id + 1);
         }
-        if let Some(r) = &mut p.result {
+        for r in p.result.iter_mut().chain(&mut p.more_results) {
             for ply in &mut r.plies {
                 ply.shape.source_file = canon(&base.join(&ply.shape.source_file));
             }
         }
+        p.check_materials().with_context(|| format!("{} cannot be opened", path.display()))?;
         Ok(p)
     }
 
@@ -365,11 +377,11 @@ impl Project {
     pub fn save(&self, path: &FsPath) -> Result<()> {
         let base = abs_parent(path);
         let mut out = self.clone();
-        out.version = PROJECT_VERSION;
+        out.version = if self.multi() { 2 } else { 1 };
         for ply in &mut out.plies {
             ply.shape.source_file = relative_to(&ply.shape.source_file, &base);
         }
-        if let Some(r) = &mut out.result {
+        for r in out.result.iter_mut().chain(&mut out.more_results) {
             for ply in &mut r.plies {
                 ply.shape.source_file = relative_to(&ply.shape.source_file, &base);
             }
@@ -542,7 +554,7 @@ impl Project {
                 RefSpec::Layer => RefPick::Layer,
             };
             proj.set_reference(&ids, &pick).with_context(|| format!("job line {}", row.line))?;
-            let variants: Vec<Variant> = row.variants.iter().map(|&(angle_deg, qty)| Variant { angle_deg, qty, kit: row.kit.clone(), split: None }).collect();
+            let variants: Vec<Variant> = row.variants.iter().map(|&(angle_deg, qty)| Variant { angle_deg, qty, kit: row.kit.clone(), split: None, material: None }).collect();
             proj.set_variants(&ids, &variants)?;
             proj.set_cosmetic(&ids, row.cosmetic)?;
             if let Some(n) = &row.name {
@@ -634,9 +646,13 @@ impl Project {
                 s.validate()?;
             }
         }
+        let mut variants = variants.to_vec();
+        for v in &mut variants {
+            v.material = self.material_key(v.material.as_deref())?;
+        }
         for &id in ids {
             let ply = self.ply_mut(id)?;
-            let mut next = variants.to_vec();
+            let mut next = variants.clone();
             for v in &mut next {
                 if let Some(s @ crate::split::Split::Manual { .. }) = &v.split {
                     let own = ply.variants.iter().any(|o| (o.angle_deg - v.angle_deg).abs() < 1e-9 && o.split.as_ref() == Some(s));
@@ -663,18 +679,21 @@ impl Project {
     }
 
     /// Gives every angle that is wider than the roll (and not split yet) an
-    /// automatic split. Plies without a confirmed 0° are skipped. Returns how
+    /// automatic split, each on the roll it is cut from (`material` replaces
+    /// the first one). Plies without a confirmed 0° are skipped. Returns how
     /// many angles were split.
     pub fn auto_split(&mut self, material: Option<&Material>) -> Result<usize> {
-        let material = match material.or(self.job.material.as_ref()) {
+        let first = match material.or(self.job.material.as_ref()) {
             Some(m) => m.clone(),
             None => bail!("choose a material for this project first"),
         };
+        let more: Vec<Material> = self.job.more_materials.iter().map(|x| x.material.clone()).collect();
         let mut n = 0;
         for p in &mut self.plies {
             let (Some(r), true) = (p.reference, p.confirmed) else { continue };
             for v in &mut p.variants {
-                if v.qty > 0 && v.split.is_none() && !crate::split::fits(&p.shape.outer, r.deg + v.angle_deg, &material, p.cosmetic) {
+                let material = v.material.as_ref().and_then(|k| more.iter().find(|m| m.name == *k)).unwrap_or(&first);
+                if v.qty > 0 && v.split.is_none() && !crate::split::fits(&p.shape.outer, r.deg + v.angle_deg, material, p.cosmetic) {
                     v.split = Some(crate::split::Split::Auto { overlap: 0.0, pieces: None });
                     n += 1;
                 }
@@ -726,31 +745,41 @@ impl Project {
     /// Plies ready for nesting. Plies without quantities are left out (with a
     /// warning); a missing or unconfirmed 0° reference is an error.
     pub fn to_plies(&self) -> Result<(Vec<PlyShape>, Vec<String>)> {
-        let (plies, _, warnings) = self.plies_with_ids()?;
+        let (plies, _, warnings) = self.plies_with_ids(None)?;
         Ok((plies, warnings))
     }
 
-    pub(crate) fn plies_with_ids(&self) -> Result<(Vec<PlyShape>, Vec<u64>, Vec<String>)> {
+    /// With `only`, the rows cut from that material (None = the first), with
+    /// the material taken off them. Names are made unique over the whole
+    /// project, so a ply has the same name in every nest.
+    pub(crate) fn plies_with_ids(&self, only: Option<&Option<String>>) -> Result<(Vec<PlyShape>, Vec<u64>, Vec<String>)> {
+        let on = |v: &Variant| only.is_none_or(|k| v.material == *k);
         let mut out = Vec::new();
         let mut ids = Vec::new();
         let mut warnings = Vec::new();
         let mut blocked = Vec::new();
         for p in &self.plies {
             if p.total_qty() == 0 {
-                warnings.push(format!("{}: no quantities set; left out", p.shape.name));
+                // Without rows it belongs to the first material.
+                if p.variants.iter().any(on) || (p.variants.is_empty() && only.is_none_or(|k| k.is_none())) {
+                    warnings.push(format!("{}: no quantities set; left out", p.shape.name));
+                }
+                continue;
+            }
+            let r = p.reference.unwrap_or(Reference { deg: 0.0, origin: RefOrigin::Manual });
+            ids.push(p.id);
+            out.push(PlyShape {
+                shape: p.shape.clone(),
+                ref_deg: r.deg,
+                ref_origin: r.origin,
+                cosmetic: p.cosmetic,
+                variants: p.variants.iter().filter(|v| v.qty > 0 && on(v)).cloned().collect(),
+            });
+            if out.last().is_some_and(|o| o.variants.is_empty()) {
                 continue;
             }
             match (p.reference, p.confirmed) {
-                (Some(r), true) => {
-                    ids.push(p.id);
-                    out.push(PlyShape {
-                        shape: p.shape.clone(),
-                        ref_deg: r.deg,
-                        ref_origin: r.origin,
-                        cosmetic: p.cosmetic,
-                        variants: p.variants.iter().filter(|v| v.qty > 0).cloned().collect(),
-                    })
-                }
+                (Some(_), true) => {}
                 (None, _) => blocked.push(format!("{} (no 0° reference)", p.shape.name)),
                 (Some(_), false) => blocked.push(format!("{} ({})", p.shape.name, p.note.as_deref().unwrap_or("0° reference not confirmed"))),
             }
@@ -758,23 +787,43 @@ impl Project {
         if !blocked.is_empty() {
             bail!("set the 0° reference before nesting:\n  {}", blocked.join("\n  "));
         }
-        if out.is_empty() {
-            bail!("no plies with quantities in the project");
-        }
         make_names_unique(&mut out);
+        let mut cut = out.iter().map(|p| !p.variants.is_empty()).collect::<Vec<_>>().into_iter();
+        ids.retain(|_| cut.next().unwrap_or(false));
+        out.retain(|p| !p.variants.is_empty());
+        if out.is_empty() {
+            match only {
+                Some(k) if self.multi() => bail!("no plies are cut from {} yet; set the material in the ply angle table", self.material_name(k)),
+                _ => bail!("no plies with quantities in the project"),
+            }
+        }
+        if only.is_some() {
+            for v in out.iter_mut().flat_map(|p| &mut p.variants) {
+                v.material = None;
+            }
+        }
         Ok((out, ids, warnings))
     }
 
-    /// The solver input for this project: confirmed plies with quantities
-    /// times the number of sets, and the project material (or `material`).
+    /// The solver input for the plies of the first material: confirmed plies
+    /// with quantities times the number of sets, on it (or on `material`).
     pub fn nest_input(&self, material: Option<&Material>) -> Result<NestInput> {
-        let material = match material.or(self.job.material.as_ref()) {
-            Some(m) => m.clone(),
+        match material.or(self.job.material.as_ref()) {
+            Some(m) => self.input_for(&None, m.clone()),
             None => bail!("choose a material for this project first"),
-        };
+        }
+    }
+
+    /// The solver input for the plies cut from the material called `name`.
+    pub fn nest_input_on(&self, name: &str) -> Result<NestInput> {
+        let slot = self.slot(name).ok_or_else(|| anyhow!("{name} is not a material of this project"))?;
+        self.input_for(&slot.key.map(Into::into), slot.material.clone())
+    }
+
+    fn input_for(&self, key: &Option<String>, material: Material) -> Result<NestInput> {
         validate_material(&material)?;
         let sets = self.job.sets.max(1);
-        let (mut plies, ply_ids, warnings) = self.plies_with_ids()?;
+        let (mut plies, ply_ids, warnings) = self.plies_with_ids(Some(key))?;
         if sets > 1 {
             for p in &mut plies {
                 for v in &mut p.variants {
@@ -805,7 +854,9 @@ impl Project {
 
     /// Like `freshness`, for a result kept outside the project.
     pub fn check_result(&self, r: &NestResult) -> Freshness {
-        match self.nest_input(None) {
+        // A result on a material that is gone never matches the first one's input.
+        let name = &r.layout.material.name;
+        match if self.slot(name).is_some() { self.nest_input_on(name) } else { self.nest_input(None) } {
             Ok(input) if input.fingerprint == r.fingerprint => Freshness { fresh: true, reason: None },
             Ok(_) => Freshness { fresh: false, reason: Some("plies, quantities, sets, material or kit grouping changed since this nest".into()) },
             Err(e) => Freshness { fresh: false, reason: Some(format!("{e:#}")) },
@@ -819,16 +870,17 @@ impl Project {
         if job.time_s == 0 || job.time_s > MAX_TIME_S {
             bail!("time must be between 1 s and {MAX_TIME_S} s");
         }
-        if let Some(m) = &job.material {
-            validate_material(m)?;
-        }
         if let Some(p) = &job.templates {
             p.validate()?;
         }
         if job.roll.as_deref().is_some_and(|r| r.trim().is_empty()) {
             bail!("a roll id must not be empty");
         }
-        self.job = job;
+        let old = std::mem::replace(&mut self.job, job);
+        if let Err(e) = self.check_materials() {
+            self.job = old;
+            return Err(e);
+        }
         Ok(())
     }
 }

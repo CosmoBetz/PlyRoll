@@ -112,7 +112,8 @@ fn variant_fit(p: &ProjectPly, v: &Variant, material: &crate::model::Material, t
     Some(fit)
 }
 
-pub fn ply_view(p: &ProjectPly, material: Option<&crate::model::Material>) -> PlyView {
+/// `material` gives the material an angle row is cut from.
+pub fn ply_view<'a>(p: &ProjectPly, material: impl Fn(&Variant) -> Option<&'a crate::model::Material>) -> PlyView {
     let s = &p.shape;
     let outer_pts = s.outer.flatten(0.05, FlattenMode::Inscribed);
     let bb = BBox::of(&outer_pts);
@@ -150,12 +151,14 @@ pub fn ply_view(p: &ProjectPly, material: Option<&crate::model::Material>) -> Pl
         holes: s.holes.iter().map(|h| pts(h, tol)).collect(),
         marks: s.marks.iter().map(|m| MarkView { pts: pts(m, tol), closed: m.closed }).collect(),
         edges,
-        fit: p.variants.iter().map(|v| material.and_then(|m| variant_fit(p, v, m, tol))).collect(),
+        fit: p.variants.iter().map(|v| material(v).and_then(|m| variant_fit(p, v, m, tol))).collect(),
     }
 }
 
 pub fn project_view(p: &Project) -> Vec<PlyView> {
-    p.plies.iter().map(|x| ply_view(x, p.job.material.as_ref())).collect()
+    let slots = p.slots();
+    let on = |v: &Variant| slots.iter().find(|s| s.key == v.material.as_deref()).map(|s| s.material);
+    p.plies.iter().map(|x| ply_view(x, on)).collect()
 }
 
 /// Angles that are wider than the roll and not split yet.

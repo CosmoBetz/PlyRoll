@@ -46,6 +46,8 @@
 
   const STATUS = { unset: "no order", check: "check order", ok: "confirmed" };
   const BADGE = { unset: "unset", check: "check", ok: "ok" };
+  const several = $derived(view.nests.length > 1);
+  const matName = (m: string | null | undefined) => m ?? view.nests[0]?.material?.name ?? "";
   const kitName = (k: string | null) => (k == null ? "No kit" : `Kit ${k}`);
   const allOk = $derived(view.layups.every((l) => l.status === "ok"));
 
@@ -280,6 +282,7 @@
               {#if ply}<PlyIcon {ply} angle={s.angle_deg} />{/if}
               <span class="name">{ply?.name ?? "?"}</span>
               <span class="angle"><span class="swatch" style="background:{angleColor(s.angle_deg)}"></span>{fmtAngle(s.angle_deg, true)}</span>
+              {#if several}<span class="mat" title={matName(s.material)}>{matName(s.material)}</span>{/if}
               {#if item.added}<span class="badge check">new</span>{/if}
               <span class="note" title={s.note}>{s.note ?? ""}</span>
             {:else}
@@ -314,7 +317,7 @@
               {@const ply = plyOf.get(one.ply)}
               {#if ply}
                 <div class="big-icon"><PlyIcon {ply} angle={one.angle_deg} w={240} h={130} /></div>
-                <p class="cap"><b>{numbers[oneIndex]}. {ply.name}</b> {fmtAngle(one.angle_deg, true)}</p>
+                <p class="cap"><b>{numbers[oneIndex]}. {ply.name}</b> {fmtAngle(one.angle_deg, true)}{several ? ` · ${matName(one.material)}` : ""}</p>
                 <p class="hint">0° runs left to right.</p>
               {/if}
               <label>Note<input value={one.note ?? ""} maxlength="500" placeholder="Where or how to lay it" onchange={(e) => setText(e.currentTarget.value)} /></label>
@@ -509,6 +512,14 @@
     gap: 5px;
     width: 64px;
     flex: none;
+  }
+  .mat {
+    width: 120px;
+    flex: none;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .swatch {
     width: 9px;

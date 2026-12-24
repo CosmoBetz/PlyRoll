@@ -8,7 +8,7 @@ use plyroll_core::project::mirror_shape;
 use plyroll_core::report::{OutputOptions, ReportMeta, RunInfo, summarize, write_outputs};
 
 fn variant(a: f64, qty: u32, kit: Option<&str>) -> Variant {
-    Variant { angle_deg: a, qty, kit: kit.map(Into::into), split: None }
+    Variant { angle_deg: a, qty, kit: kit.map(Into::into), split: None, material: None }
 }
 
 /// An L with a hole: no symmetry, so a wrong turn or mirror shows.

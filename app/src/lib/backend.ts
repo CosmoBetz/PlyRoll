@@ -26,6 +26,14 @@ export interface Backend {
   setMirrored(ids: number[], on: boolean): Promise<AppView>;
   rename(id: number, name: string): Promise<AppView>;
   remove(ids: number[]): Promise<AppView>;
+  /** Adds a material to the project. */
+  addMaterial(m: Material): Promise<AppView>;
+  /** Puts a material in place of `name` (null: the first, or none yet); its plies go along. */
+  replaceMaterial(name: string | null, m: Material): Promise<AppView>;
+  /** Refused while plies are cut from it. */
+  removeMaterial(name: string): Promise<AppView>;
+  /** Cuts every angle of these plies from a material of the project. */
+  setPlyMaterial(ids: number[], name: string): Promise<AppView>;
   /** Saves the order and notes of one kit (null = plies without a kit). */
   setLayup(kit: string | null, steps: LayupStep[], notes: string): Promise<AppView>;
   /** Accepts a kit's order as listed now, or takes that back. */
@@ -44,19 +52,19 @@ export interface Backend {
   /** Adds or replaces; `original` is the id before editing. Usage history is kept by the backend. */
   saveRoll(original: string | null, r: Roll): Promise<RollsView>;
   deleteRoll(id: string): Promise<RollsView>;
-  /** Takes the current nest's used length off the job's roll. */
-  bookRoll(): Promise<RollsView>;
-  /** Puts the current nest's booking back on its roll. */
-  unbookRoll(): Promise<RollsView>;
+  /** Takes the used length of a material's nest off its roll. */
+  bookRoll(material: string): Promise<RollsView>;
+  /** Puts that booking back on the roll. */
+  unbookRoll(material: string): Promise<RollsView>;
   // Nesting
-  /** With `keepLocked`, the current result's locked plies stay and the rest is nested after them. */
-  startNest(keepLocked?: boolean): Promise<NestStarted>;
+  /** Nests one material. With `keepLocked`, its nest's locked plies stay and the rest is nested after them. */
+  startNest(material: string, keepLocked?: boolean): Promise<NestStarted>;
   stopNest(): Promise<void>;
   onNest(on: { progress: (p: NestProgress) => void; done: (d: NestDone) => void }): Promise<() => void>;
-  /** Moves, turns or locks plies of the current result (its own undo). */
-  editResult(edit: Edit): Promise<AppView>;
-  undoEdit(redo: boolean): Promise<AppView>;
-  /** Writes the cut files of the current result; returns the paths. */
+  /** Moves, turns or locks plies of a material's nest (its own undo). */
+  editResult(material: string, edit: Edit): Promise<AppView>;
+  undoEdit(material: string, redo: boolean): Promise<AppView>;
+  /** Writes the cut files of every material's nest; returns the paths. */
   exportResult(dir: string): Promise<string[]>;
   // Native dialogs
   pickProjectToOpen(): Promise<string | null>;

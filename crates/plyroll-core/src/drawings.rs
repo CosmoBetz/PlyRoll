@@ -128,7 +128,7 @@ pub fn drawings(plies: &[PlyShape], turn: Turn) -> Vec<Drawing> {
 }
 
 /// Letters, digits and `-_.+`; anything else becomes one `_` ("rib [1/2]" -> "rib_1_2").
-fn file_safe(name: &str) -> String {
+pub(crate) fn file_safe(name: &str) -> String {
     let mut s = String::new();
     for c in name.chars() {
         if c.is_alphanumeric() || "-.+".contains(c) {

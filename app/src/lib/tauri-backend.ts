@@ -26,6 +26,10 @@ export const tauriBackend: Backend = {
   setMirrored: (ids, on) => invoke<AppView>("set_mirrored", { ids, on }),
   rename: (id, name) => invoke<AppView>("rename_ply", { id, name }),
   remove: (ids) => invoke<AppView>("remove_plies", { ids }),
+  addMaterial: (material) => invoke<AppView>("add_material", { material }),
+  replaceMaterial: (name, material) => invoke<AppView>("replace_material", { name, material }),
+  removeMaterial: (name) => invoke<AppView>("remove_material", { name }),
+  setPlyMaterial: (ids, name) => invoke<AppView>("set_ply_material", { ids, name }),
   setLayup: (kit, steps, notes) => invoke<AppView>("set_layup", { kit, steps, notes }),
   confirmLayup: (kit, on) => invoke<AppView>("confirm_layup", { kit, on }),
   undo: () => invoke<AppView>("undo"),
@@ -38,9 +42,9 @@ export const tauriBackend: Backend = {
   rolls: () => invoke<RollsView>("get_rolls"),
   saveRoll: (original, roll) => invoke<RollsView>("save_roll", { original, roll }),
   deleteRoll: (id) => invoke<RollsView>("delete_roll", { id }),
-  bookRoll: () => invoke<RollsView>("book_roll"),
-  unbookRoll: () => invoke<RollsView>("unbook_roll"),
-  startNest: (keepLocked = false) => invoke<NestStarted>("start_nest", { keepLocked }),
+  bookRoll: (material) => invoke<RollsView>("book_roll", { material }),
+  unbookRoll: (material) => invoke<RollsView>("unbook_roll", { material }),
+  startNest: (material, keepLocked = false) => invoke<NestStarted>("start_nest", { material, keepLocked }),
   stopNest: () => invoke<void>("stop_nest"),
   async onNest(on) {
     const a = await listen<NestProgress>("nest-progress", (e) => on.progress(e.payload));
@@ -50,8 +54,8 @@ export const tauriBackend: Backend = {
       b();
     };
   },
-  editResult: (edit) => invoke<AppView>("edit_result", { edit }),
-  undoEdit: (redo) => invoke<AppView>("undo_edit", { redo }),
+  editResult: (material, edit) => invoke<AppView>("edit_result", { material, edit }),
+  undoEdit: (material, redo) => invoke<AppView>("undo_edit", { material, redo }),
   exportResult: (dir) => invoke<string[]>("export_result", { dir }),
 
   async pickProjectToOpen() {

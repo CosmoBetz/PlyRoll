@@ -4,15 +4,17 @@
 //! every time it is read: steps whose ply is gone are dropped, missing plies
 //! are added at the end, and either one puts the order back to "check". So no
 //! edit of the plies can leave a wrong order looking right, and undoing the
-//! edit brings the confirmed order back.
+//! edit brings the confirmed order back. A ply that is cut from another
+//! material than before keeps its place, but the order has to be checked.
 //!
 //! The order is not part of the nest: changing it never makes a nest out of
 //! date. The plybook ties every step to the plies cut for it and is refused
-//! unless each cut ply belongs to exactly one step.
+//! unless each cut ply belongs to exactly one step. With several materials
+//! the order spans all of them, and the plybook is made from all their nests.
 
 use crate::export::{angle_text, cut_order};
 use crate::model::{Layout, PlyShape};
-use crate::project::Project;
+use crate::project::{NestResult, Project};
 use anyhow::{Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -29,6 +31,9 @@ pub enum Step {
         /// Project ply id.
         ply: u64,
         angle_deg: f64,
+        /// Material it is cut from; None = the first (`Variant::material`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        material: Option<String>,
         /// Where or how to lay it.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         note: String,
@@ -41,7 +46,7 @@ impl Step {
     /// The step without its note, to tell a new order from a new note.
     fn bare(&self) -> Step {
         match self {
-            Step::Ply { ply, angle_deg, .. } => Step::Ply { ply: *ply, angle_deg: *angle_deg, note: String::new() },
+            Step::Ply { ply, angle_deg, material, .. } => Step::Ply { ply: *ply, angle_deg: *angle_deg, material: material.clone(), note: String::new() },
             s => s.clone(),
         }
     }
@@ -91,8 +96,25 @@ pub struct LayupState {
     pub changes: Vec<String>,
 }
 
-/// Plies of one kit, per set: (project ply id, angle, quantity).
-type Demand = Vec<(u64, f64, u32)>;
+/// Equal plies of one kit, per set.
+#[derive(Clone, Debug)]
+struct Need {
+    ply: u64,
+    angle_deg: f64,
+    material: Option<String>,
+    qty: u32,
+}
+
+impl Need {
+    /// Is it this shape at this angle (from any material)?
+    fn cut_as(&self, ply: u64, angle: f64) -> bool {
+        self.ply == ply && same_angle(self.angle_deg, angle)
+    }
+
+    fn is(&self, ply: u64, angle: f64, material: &Option<String>) -> bool {
+        self.cut_as(ply, angle) && self.material == *material
+    }
+}
 
 fn same_angle(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
@@ -107,6 +129,20 @@ pub fn kit_name(kit: &Option<String>) -> String {
 pub struct Plybook {
     pub sets: u32,
     pub kits: Vec<BookKit>,
+}
+
+/// The nest of one material, for the plybook.
+#[derive(Clone, Copy, Debug)]
+pub struct BookNest<'a> {
+    pub plies: &'a [PlyShape],
+    pub ply_ids: &'a [u64],
+    pub layout: &'a Layout,
+}
+
+impl<'a> From<&'a NestResult> for BookNest<'a> {
+    fn from(r: &'a NestResult) -> Self {
+        BookNest { plies: &r.plies, ply_ids: &r.ply_ids, layout: &r.layout }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,15 +166,17 @@ pub struct BookPly {
     pub name: String,
     pub angle_deg: f64,
     pub note: String,
+    /// Which nest it is cut in (index into the nests the book is made from).
+    pub nest: usize,
     /// One, or one per piece of a split ply.
     pub pieces: Vec<BookPiece>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BookPiece {
-    /// Index into the nested plies.
+    /// Index into the plies of its nest.
     pub shape_idx: usize,
-    /// Cut number for each set (the `order` column of plies.csv).
+    /// Cut number in its nest for each set (the `order` column of plies.csv).
     pub cuts: Vec<usize>,
 }
 
@@ -156,22 +194,24 @@ impl Project {
         kits
     }
 
-    fn demand(&self, kit: &Option<String>) -> Demand {
-        let mut out: Demand = Vec::new();
+    fn demand(&self, kit: &Option<String>) -> Vec<Need> {
+        let mut out: Vec<Need> = Vec::new();
         for p in &self.plies {
             for v in p.variants.iter().filter(|v| v.qty > 0 && v.kit == *kit) {
-                match out.iter_mut().find(|(id, a, _)| *id == p.id && same_angle(*a, v.angle_deg)) {
-                    Some(d) => d.2 += v.qty,
-                    None => out.push((p.id, v.angle_deg, v.qty)),
+                match out.iter_mut().find(|n| n.is(p.id, v.angle_deg, &v.material)) {
+                    Some(n) => n.qty += v.qty,
+                    None => out.push(Need { ply: p.id, angle_deg: v.angle_deg, material: v.material.clone(), qty: v.qty }),
                 }
             }
         }
         out
     }
 
-    fn step_label(&self, id: u64, angle: f64) -> String {
+    /// "rib 45°", with the material when the project has several.
+    fn step_label(&self, id: u64, angle: f64, material: &Option<String>) -> String {
         let name = self.ply(id).map_or_else(|_| "a removed ply".to_string(), |p| p.shape.name.clone());
-        format!("{name} {}°", angle_text(angle))
+        let on = if self.multi() { format!(" {}", self.material_name(material)) } else { String::new() };
+        format!("{name} {}°{on}", angle_text(angle))
     }
 
     /// Every kit's layup order, checked against the current quantities.
@@ -181,33 +221,50 @@ impl Project {
 
     fn layup_state(&self, kit: &Option<String>) -> LayupState {
         let mut left = self.demand(kit);
-        let plies = left.iter().map(|d| d.2 as usize).sum();
+        let plies = left.iter().map(|n| n.qty as usize).sum();
         let saved = self.layups.iter().find(|l| l.kit == *kit);
         let mut items = Vec::new();
         let mut dropped: Vec<(String, usize)> = Vec::new();
         let mut added: Vec<(String, usize)> = Vec::new();
-        for step in saved.map_or(&[][..], |l| &l.steps) {
-            if let Step::Ply { ply, angle_deg, .. } = step {
-                match left.iter_mut().find(|(id, a, n)| id == ply && same_angle(*a, *angle_deg) && *n > 0) {
-                    Some(d) => d.2 -= 1,
+        let mut moved: Vec<(String, usize)> = Vec::new();
+        let steps = saved.map_or(&[][..], |l| &l.steps);
+        // Steps whose ply is still there as it was come first, so a ply that
+        // changed material cannot take the place of one that did not.
+        let same: Vec<bool> = steps
+            .iter()
+            .map(|s| match s {
+                Step::Ply { ply, angle_deg, material, .. } => take(&mut left, |n| n.is(*ply, *angle_deg, material)).is_some(),
+                Step::Work { .. } => true,
+            })
+            .collect();
+        for (step, same) in steps.iter().zip(same) {
+            let mut step = step.clone();
+            if !same && let Step::Ply { ply, angle_deg, material, .. } = &mut step {
+                let was = self.step_label(*ply, *angle_deg, material);
+                match take(&mut left, |n| n.cut_as(*ply, *angle_deg)) {
+                    Some(now) => {
+                        *material = now;
+                        count(&mut moved, format!("{was} is now cut from {}", self.material_name(material)));
+                    }
                     None => {
-                        count(&mut dropped, self.step_label(*ply, *angle_deg));
+                        count(&mut dropped, was);
                         continue;
                     }
                 }
             }
-            items.push(LayupItem { step: step.clone(), added: false });
+            items.push(LayupItem { step, added: false });
         }
-        for (ply, angle_deg, n) in left {
-            for _ in 0..n {
-                items.push(LayupItem { step: Step::Ply { ply, angle_deg, note: String::new() }, added: saved.is_some() });
-                count(&mut added, self.step_label(ply, angle_deg));
+        for n in left {
+            for _ in 0..n.qty {
+                count(&mut added, self.step_label(n.ply, n.angle_deg, &n.material));
+                items.push(LayupItem { step: Step::Ply { ply: n.ply, angle_deg: n.angle_deg, material: n.material.clone(), note: String::new() }, added: saved.is_some() });
             }
         }
         let mut changes = Vec::new();
         if saved.is_some() {
             changes.extend(added.iter().map(|(l, n)| format!("{l} ×{n} added at the end")));
             changes.extend(dropped.iter().map(|(l, n)| format!("{l} ×{n} removed")));
+            changes.extend(moved.iter().map(|(l, n)| if *n > 1 { format!("{l} (×{n})") } else { l.clone() }));
         }
         let status = match saved {
             None => LayupStatus::Unset,
@@ -230,13 +287,13 @@ impl Project {
         let mut clean = Vec::with_capacity(steps.len());
         for s in steps {
             clean.push(match s {
-                Step::Ply { ply, angle_deg, note } => {
-                    let d = left
+                Step::Ply { ply, angle_deg, material, note } => {
+                    let n = left
                         .iter_mut()
-                        .find(|(id, a, n)| *id == ply && same_angle(*a, angle_deg) && *n > 0)
-                        .ok_or_else(|| anyhow!("{} has more {} than its quantity", kit_name(kit), self.step_label(ply, angle_deg)))?;
-                    d.2 -= 1;
-                    Step::Ply { ply, angle_deg: d.1, note: text(&note)? }
+                        .find(|n| n.qty > 0 && n.is(ply, angle_deg, &material))
+                        .ok_or_else(|| anyhow!("{} has more {} than its quantity", kit_name(kit), self.step_label(ply, angle_deg, &material)))?;
+                    n.qty -= 1;
+                    Step::Ply { ply, angle_deg: n.angle_deg, material, note: text(&note)? }
                 }
                 Step::Work { text: t } => {
                     let t = text(&t)?;
@@ -245,8 +302,8 @@ impl Project {
                 }
             });
         }
-        if let Some((id, a, n)) = left.iter().find(|d| d.2 > 0) {
-            bail!("{} is missing {} ×{n}", kit_name(kit), self.step_label(*id, *a));
+        if let Some(n) = left.iter().find(|n| n.qty > 0) {
+            bail!("{} is missing {} ×{}", kit_name(kit), self.step_label(n.ply, n.angle_deg, &n.material), n.qty);
         }
         let notes = notes.trim();
         ensure!(notes.chars().count() <= 4 * MAX_TEXT, "the layup notes are too long (at most {} characters)", 4 * MAX_TEXT);
@@ -290,49 +347,56 @@ impl Project {
         Ok(())
     }
 
-    /// Ties the confirmed layup orders to the plies of a nest of this project.
-    /// `plies` and `ply_ids` are the nested ones (`NestInput` / `NestResult`).
-    pub fn plybook(&self, plies: &[PlyShape], ply_ids: &[u64], layout: &Layout) -> Result<Plybook> {
+    /// Ties the confirmed layup orders to the plies of the nests of this
+    /// project: one nest per material with plies to cut, in that order
+    /// (`cut_keys`).
+    pub fn plybook(&self, nests: &[BookNest]) -> Result<Plybook> {
         self.layups_confirmed()?;
-        ensure!(plies.len() == ply_ids.len(), "the nest does not say which project plies it was made from");
+        let keys = self.cut_keys();
+        ensure!(nests.len() == keys.len(), "the plybook needs the nest of every material");
         let sets = self.job.sets.max(1);
-        let mut cut_no = vec![0usize; layout.placements.len()];
-        for (n, i) in cut_order(plies, layout).into_iter().enumerate() {
-            cut_no[i] = n + 1;
-        }
         // Each cut ply is taken out of this once, so none can be used twice.
-        let mut cuts: HashMap<(usize, usize, u32), usize> = HashMap::new();
-        for (i, p) in layout.placements.iter().enumerate() {
-            ensure!(cuts.insert((p.shape_idx, p.variant_idx, p.copy), cut_no[i]).is_none(), "the nest has a ply twice; nest again");
+        let mut cuts: HashMap<(usize, usize, usize, u32), usize> = HashMap::new();
+        let mut sources = Vec::new();
+        for (k, (nest, key)) in nests.iter().zip(&keys).enumerate() {
+            ensure!(nest.plies.len() == nest.ply_ids.len(), "the nest does not say which project plies it was made from");
+            ensure!(!self.multi() || nest.layout.material.name == self.material_name(key), "the nest on {} is not the one on {}", nest.layout.material.name, self.material_name(key));
+            for (n, i) in cut_order(nest.plies, nest.layout).into_iter().enumerate() {
+                let p = &nest.layout.placements[i];
+                ensure!(cuts.insert((k, p.shape_idx, p.variant_idx, p.copy), n + 1).is_none(), "the nest has a ply twice; nest again");
+            }
+            let (source, ids, _) = self.plies_with_ids(Some(key))?;
+            sources.push((source, ids));
         }
-        let (source, source_ids, _) = self.plies_with_ids()?;
         let mut kits = Vec::new();
         for state in self.layup_states() {
             let mut steps = Vec::new();
-            let mut used: Vec<(u64, f64, u32)> = Vec::new();
+            let mut used: Vec<Need> = Vec::new();
             let mut no = 0;
             for item in state.items {
-                let (ply, angle_deg, note) = match item.step {
+                let (ply, angle_deg, material, note) = match item.step {
                     Step::Work { text } => {
                         steps.push(BookStep::Work(text));
                         continue;
                     }
-                    Step::Ply { ply, angle_deg, note } => (ply, angle_deg, note),
+                    Step::Ply { ply, angle_deg, material, note } => (ply, angle_deg, material, note),
                 };
                 no += 1;
-                let nth = match used.iter_mut().find(|(id, a, _)| *id == ply && same_angle(*a, angle_deg)) {
+                let nth = match used.iter_mut().find(|n| n.is(ply, angle_deg, &material)) {
                     Some(u) => {
-                        u.2 += 1;
-                        u.2
+                        u.qty += 1;
+                        u.qty
                     }
                     None => {
-                        used.push((ply, angle_deg, 0));
+                        used.push(Need { ply, angle_deg, material: material.clone(), qty: 0 });
                         0
                     }
                 };
+                let nest = keys.iter().position(|k| *k == material).ok_or_else(|| anyhow!("a layup ply is not in the nest"))?;
+                let (source, source_ids) = &sources[nest];
                 let src = source_ids.iter().position(|&id| id == ply).ok_or_else(|| anyhow!("a layup ply is not in the nest"))?;
                 let label = format!("{} {}°", source[src].shape.name, angle_text(angle_deg));
-                let runs = piece_runs(&source[src], ply, angle_deg, &state.kit, plies, ply_ids, layout)?;
+                let runs = piece_runs(&source[src], ply, angle_deg, &state.kit, &nests[nest])?;
                 // The nth such ply of a set, counted through the rows of the angle table.
                 let mut k = nth;
                 let mut found = None;
@@ -351,12 +415,12 @@ impl Project {
                     .iter()
                     .map(|&(si, vi)| {
                         let nos = (0..sets)
-                            .map(|s| cuts.remove(&(si, vi, s * per_set + k + 1)).ok_or_else(|| anyhow!("{label}: a ply of the layup is not in the nest")))
+                            .map(|s| cuts.remove(&(nest, si, vi, s * per_set + k + 1)).ok_or_else(|| anyhow!("{label}: a ply of the layup is not in the nest")))
                             .collect::<Result<Vec<_>>>()?;
                         Ok(BookPiece { shape_idx: si, cuts: nos })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                steps.push(BookStep::Ply(BookPly { no, name: source[src].shape.name.clone(), angle_deg, note, pieces }));
+                steps.push(BookStep::Ply(BookPly { no, name: source[src].shape.name.clone(), angle_deg, note, nest, pieces }));
             }
             kits.push(BookKit { kit: state.kit, notes: state.notes, steps });
         }
@@ -374,8 +438,9 @@ struct Run {
 
 /// The nested plies of one shape, angle and kit, a run per row of the angle
 /// table. `split::expand` lists the rows that are not split first, then the
-/// pieces of each split row.
-fn piece_runs(src: &PlyShape, id: u64, angle: f64, kit: &Option<String>, plies: &[PlyShape], ids: &[u64], layout: &Layout) -> Result<Vec<Run>> {
+/// pieces of each split row. `src` holds only the rows cut in this nest.
+fn piece_runs(src: &PlyShape, id: u64, angle: f64, kit: &Option<String>, nest: &BookNest) -> Result<Vec<Run>> {
+    let BookNest { plies, ply_ids: ids, layout } = *nest;
     let mut found: Vec<(usize, usize)> = Vec::new();
     for (si, p) in plies.iter().enumerate().filter(|(si, _)| ids[*si] == id) {
         found.extend(p.variants.iter().enumerate().filter(|(_, v)| v.qty > 0 && same_angle(v.angle_deg, angle) && v.kit == *kit).map(|(vi, _)| (si, vi)));
@@ -400,6 +465,13 @@ fn piece_runs(src: &PlyShape, id: u64, angle: f64, kit: &Option<String>, plies: 
     }
     ensure!(rest.is_empty(), "{}: the nest has other pieces than the project", src.shape.name);
     Ok(runs)
+}
+
+/// Takes one ply of the first need that fits; gives its material.
+fn take(left: &mut [Need], fits: impl Fn(&Need) -> bool) -> Option<Option<String>> {
+    let n = left.iter_mut().find(|n| n.qty > 0 && fits(n))?;
+    n.qty -= 1;
+    Some(n.material.clone())
 }
 
 fn count(list: &mut Vec<(String, usize)>, label: String) {
@@ -428,10 +500,10 @@ pub fn describe(p: &Project, s: &LayupState) -> Vec<String> {
     s.items
         .iter()
         .map(|i| match &i.step {
-            Step::Ply { ply, angle_deg, note } => {
+            Step::Ply { ply, angle_deg, material, note } => {
                 no += 1;
                 let note = if note.is_empty() { String::new() } else { format!("  ({note})") };
-                format!("{no:>4}  {}{note}{}", p.step_label(*ply, *angle_deg), if i.added { "  NEW, check its place" } else { "" })
+                format!("{no:>4}  {}{note}{}", p.step_label(*ply, *angle_deg, material), if i.added { "  NEW, check its place" } else { "" })
             }
             Step::Work { text } => format!("   -  {text}"),
         })

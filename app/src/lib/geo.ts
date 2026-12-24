@@ -82,8 +82,9 @@ export function totalQty(vs: Variant[]): number {
   return vs.reduce((s, v) => s + v.qty, 0);
 }
 
+/** "+45° ×2", with the material of a row not cut from the project's first one. */
 export function variantLabel(v: Variant): string {
-  return `${fmtAngle(v.angle_deg, true)} ×${v.qty}`;
+  return `${fmtAngle(v.angle_deg, true)} ×${v.qty}${v.material ? ` ${v.material}` : ""}`;
 }
 
 export const ORIGIN_LABEL: Record<string, string> = {

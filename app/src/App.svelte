@@ -35,6 +35,12 @@
   let showImport = $state(false);
   let sources = $state<SourceFile[] | null>(null);
   let live = $state<LiveNest | null>(null);
+  /** Name of the material in view (Nest); the first one when it is not in the project. */
+  let matSel = $state<string | null>(null);
+  const nest = $derived(view?.nests.find((n) => n.material?.name === matSel) ?? view?.nests[0]);
+  const materialNames = $derived((view?.nests ?? []).flatMap((n) => (n.material ? [n.material.name] : [])));
+  /** Materials still to nest after the one that runs. */
+  let queue = $state<string[]>([]);
   /** Done events that arrived before startNest returned. */
   const earlyDone = new Map<number, NestDone>();
 
@@ -212,6 +218,7 @@
     selection = [];
     activeId = null;
     live = null;
+    queue = [];
     await run(() => backend!.newProject());
   }
 
@@ -222,6 +229,7 @@
     selection = [];
     activeId = null;
     live = null;
+    queue = [];
     await run(() => backend!.openProject(path), "Project opened");
   }
 
@@ -293,43 +301,72 @@
     return rollCall(() => backend!.deleteRoll(id), `Deleted roll ${id}`);
   }
   function useRoll(id: string) {
-    if (!view) return;
+    const r = rolls.rolls.find((x) => x.id === id);
+    if (!view || !r) return;
     showRolls = false;
-    setJob({ ...view.job, roll: id });
+    setRoll(r.material, id);
   }
-  const bookRoll = () => rollCall(() => backend!.bookRoll(), "Booked on the roll");
+  /** Picks the roll one of the project's materials is cut from. */
+  function setRoll(material: string, id: string | null) {
+    if (!view) return;
+    const job = view.job;
+    if (job.material?.name === material) setJob({ ...job, roll: id });
+    else setJob({ ...job, more_materials: job.more_materials?.map((x) => (x.material.name === material ? { ...x, roll: id } : x)) });
+  }
+  const current = () => nest?.material?.name ?? "";
+  const bookRoll = () => rollCall(() => backend!.bookRoll(current()), "Booked on the roll");
   async function unbookRoll() {
     if (!(await backend!.confirm("Take this nest's booking back? Its length goes back on the roll.", "Take back"))) return;
-    await rollCall(() => backend!.unbookRoll(), "Booking taken back");
+    await rollCall(() => backend!.unbookRoll(current()), "Booking taken back");
   }
 
-  function useMaterial(m: Material) {
+  /** Puts a material in place of the one in view, or updates the project's copy of it. */
+  async function useMaterial(m: Material) {
     if (!view) return;
     showMaterials = false;
-    setJob({ ...view.job, material: structuredClone($state.snapshot(m)) });
+    const name = materialNames.includes(m.name) ? m.name : (nest?.material?.name ?? null);
+    if (await run(() => backend!.replaceMaterial(name, $state.snapshot(m) as Material))) matSel = m.name;
+  }
+  async function addMaterial(m: Material) {
+    showMaterials = false;
+    if (await run(() => backend!.addMaterial($state.snapshot(m) as Material), `Added ${m.name}. Choose the angles cut from it in the Plies view.`)) matSel = m.name;
+  }
+  const removeMaterial = (name: string) => run(() => backend!.removeMaterial(name), `Removed ${name} from the project`);
+  const setPlyMaterial = (name: string) => backend && run(() => backend!.setPlyMaterial([...targetIds], name));
+
+  /** Nests materials one after another. */
+  async function startAll(names: string[]) {
+    if (live || !names.length) return;
+    queue = names.slice(1);
+    matSel = names[0];
+    if (!(await startNest())) queue = [];
   }
 
-  async function startNest(keepLocked = false) {
-    if (!backend || live) return;
+  /** Nests the material in view; false when it did not start. */
+  async function startNest(keepLocked = false): Promise<boolean> {
+    if (!backend || live) return false;
     // Nesting everything again replaces the layout, hand edits and locks included.
-    const r = view?.result;
+    const r = nest?.result;
     if (!keepLocked && r && r.fresh && (r.run.edits > 0 || r.locked.length > 0)) {
       const what = [r.run.edits ? `${r.run.edits} hand edit${r.run.edits === 1 ? "" : "s"}` : "", r.locked.length ? `${r.locked.length} locked pl${r.locked.length === 1 ? "y" : "ies"}` : ""]
         .filter(Boolean)
         .join(" and ");
-      if (!(await backend.confirm(`Nesting again replaces this layout with its ${what}. Locked plies are not kept in place${r.locked.length && !r.sections.length ? " (Nest the unlocked plies keeps them)" : ""}.`, "Nest everything again"))) return;
+      if (!(await backend.confirm(`Nesting again replaces this layout with its ${what}. Locked plies are not kept in place${r.locked.length && !r.sections.length ? " (Nest the unlocked plies keeps them)" : ""}.`, "Nest everything again"))) return false;
     }
     try {
-      const s = await backend.startNest(keepLocked);
+      const s = await backend.startNest(current(), keepLocked);
       live = { run: s.run, time_s: s.time_s, shapes: s.shapes, placements: null, length: null, density: null, elapsed: 0, phase: "start", stopping: false, sections: [], section: null };
       const early = earlyDone.get(s.run);
       if (early) nestDone(early);
+      return true;
     } catch (e) {
       toast(String(e), "error");
+      return false;
     }
   }
   async function stopNest() {
     if (!backend) return;
+    queue = [];
     if (live) live.stopping = true;
     await backend.stopNest();
   }
@@ -338,14 +375,18 @@
       earlyDone.set(d.run, d);
       return;
     }
+    const name = live.shapes.material.name;
     live = null;
     earlyDone.clear();
     show(await backend!.state());
-    if (d.error) toast(`Nesting failed: ${d.error}`, "error");
-    else if (view?.result) {
-      const r = view.result.summary;
-      toast(`${d.stopped ? "Stopped" : "Done"}: ${r.used_length_mm.toFixed(1)} mm, ${(100 * r.utilization_of_usable_area).toFixed(1)}% of usable area${r.verification.ok ? "" : " — FAILED verification"}`, r.verification.ok ? "info" : "error");
+    const on = materialNames.length > 1 ? `${name}: ` : "";
+    const done = view?.nests.find((n) => n.material?.name === name)?.result;
+    if (d.error) toast(`${on}Nesting failed: ${d.error}`, "error");
+    else if (done) {
+      const r = done.summary;
+      toast(`${on}${d.stopped ? "Stopped" : "Done"}: ${r.used_length_mm.toFixed(1)} mm, ${(100 * r.utilization_of_usable_area).toFixed(1)}% of usable area${r.verification.ok ? "" : " — FAILED verification"}`, r.verification.ok ? "info" : "error");
     }
+    if (queue.length) startAll([...queue]);
   }
   async function exportResult() {
     if (!backend) return;
@@ -357,8 +398,14 @@
       const files = await backend.exportResult(dir);
       // The ply drawings folder as one entry, not a name per ply.
       const inFolder = (f: string) => /[\\/]ply-drawings[\\/][^\\/]*$/.test(f);
-      const names = files.filter((f) => !inFolder(f)).map((f) => f.split(/[\\/]/).pop());
+      const inDir = (f: string) => f.slice(dir.replace(/[\\/]$/, "").length + 1);
+      const names = files.filter((f) => !inFolder(f)).map(inDir);
       const drawn = files.filter(inFolder).length;
+      if (names.includes("materials.csv")) {
+        const folders = [...new Set(names.filter((n) => /[\\/]/.test(n)).map((n) => n.split(/[\\/]/)[0]))];
+        toast(`Wrote ${[...folders.map((x) => `${x}/`), ...names.filter((n) => !/[\\/]/.test(n))].join(", ")} to ${dir}`);
+        return;
+      }
       if (drawn) names.push(`ply-drawings/ (${drawn} drawings)`);
       toast(`Wrote ${names.join(", ")} to ${dir}`);
     } catch (e) {
@@ -369,16 +416,16 @@
   // In the Nest view, undo and redo act on hand edits of the layout first, while
   // the layout can be edited (current, no nest running, not booked); otherwise on the project.
   const layoutEditable = $derived.by(() => {
-    const r = view?.result;
+    const r = nest?.result;
     if (mode !== "nest" || !r || !r.fresh || live || view?.running != null) return false;
     return !rolls.rolls.some((x) => x.usage?.some((u) => u.result === r.key));
   });
-  const editUndo = $derived(layoutEditable && !!view?.can_undo_edit);
-  const editRedo = $derived(layoutEditable && !!view?.can_redo_edit);
-  const undoEdit = (redo: boolean) => backend && run(() => backend!.undoEdit(redo));
+  const editUndo = $derived(layoutEditable && !!nest?.can_undo_edit);
+  const editRedo = $derived(layoutEditable && !!nest?.can_redo_edit);
+  const undoEdit = (redo: boolean) => backend && run(() => backend!.undoEdit(current(), redo));
   const undo = () => backend && (editUndo ? undoEdit(false) : view?.can_undo && run(() => backend!.undo()));
   const redo = () => backend && (editRedo ? undoEdit(true) : view?.can_redo && run(() => backend!.redo()));
-  const editResult = (e: Edit) => run(() => backend!.editResult(e));
+  const editResult = (e: Edit) => run(() => backend!.editResult(current(), e));
 
   /** [ / Q turn clockwise, ] / E counter-clockwise; by key so it works on any layout. */
   function turnDir(e: KeyboardEvent): -1 | 0 | 1 {
@@ -532,7 +579,7 @@
     <div class="tabs" role="tablist">
       <button role="tab" aria-selected={mode === "plies"} class:on={mode === "plies"} onclick={() => (mode = "plies")} title="Plies and 0° references (⌘1)">Plies</button>
       <button role="tab" aria-selected={mode === "nest"} class:on={mode === "nest"} onclick={() => (mode = "nest")} title="Material, nesting and cut files (⌘2)"
-        >Nest{#if live}<span class="pulse" title="Nesting"></span>{:else if view?.result && !view.result.fresh}<span class="stale-dot" title="Result out of date"></span>{/if}</button
+        >Nest{#if live}<span class="pulse" title="Nesting"></span>{:else if view?.nests.some((n) => n.used && n.result && !n.result.fresh)}<span class="stale-dot" title="Result out of date"></span>{/if}</button
       >
       <button role="tab" aria-selected={mode === "layup"} class:on={mode === "layup"} onclick={() => (mode = "layup")} title="Layup order and plybook (⌘3)"
         >Layup{#if view?.layups.some((l) => l.status === "check")}<span class="stale-dot" title="A layup order needs a check"></span>{/if}</button
@@ -580,13 +627,21 @@
         <p class="hint">or drop DXF files here · <button class="link" onclick={openProject}>open a project</button></p>
       </div>
     </div>
-  {:else if mode === "nest"}
+  {:else if mode === "nest" && nest}
     <NestView
       {view}
+      {nest}
+      queued={queue}
       {library}
       {live}
       onjob={setJob}
+      onselect={(name) => (matSel = name)}
+      onmaterial={useMaterial}
+      onadd={addMaterial}
+      onremove={removeMaterial}
+      onroll={(id) => setRoll(current(), id)}
       onstart={startNest}
+      onstartall={startAll}
       onstop={stopNest}
       onexport={exportResult}
       onmanage={() => (showMaterials = true)}
@@ -663,6 +718,8 @@
         <Inspector
           {active}
           selected={selectedPlies.length ? selectedPlies : [active]}
+          materials={materialNames}
+          onmaterial={setPlyMaterial}
           {pointsMode}
           onpick={pick}
           ontogglepoints={() => (pointsMode = !pointsMode)}
@@ -681,11 +738,13 @@
   {#if showMaterials && view}
     <MaterialDialog
       {library}
-      current={view.job.material?.name ?? null}
+      current={nest?.material?.name ?? null}
+      names={materialNames}
       onsave={saveMaterial}
       ondelete={deleteMaterial}
       onimport={importMaterials}
       onuse={useMaterial}
+      onadd={addMaterial}
       onclose={() => (showMaterials = false)}
     />
   {/if}
@@ -694,8 +753,9 @@
     <RollsDialog
       {rolls}
       {library}
-      material={view.job.material?.name ?? null}
-      current={view.job.roll ?? null}
+      material={nest?.material?.name ?? null}
+      materials={materialNames}
+      current={nest?.roll ?? null}
       onsave={saveRoll}
       ondelete={deleteRoll}
       onuse={useRoll}

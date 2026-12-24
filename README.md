@@ -156,6 +156,25 @@ Or nest the saved project from the command line. It uses the project's material,
 project are used; `--auto-split` also splits the angles that are still too wide (for a job CSV it is the only way to
 split).
 
+### Several materials
+
+A project can use several materials, for example UD with a twill cover ply.
+
+- In the Nest view, choose one under **Add another material…**. Then set the material of each angle in the ply angle
+  table; **All angles from** sets them all at once.
+- Every material gets its own nest, roll and hand edits. **Nest all that need it** runs them one after another, each
+  for the full time.
+- The layup order covers all materials. A ply that moves to another material keeps its place, and the order goes back
+  to *check order*.
+- Export needs an up-to-date nest for every material that has plies. It writes a folder per material, one `plybook.pdf` for all of
+  them, and `materials.csv`, which lists the folders. If one nest fails its check, no cut files are written.
+- Cut numbers start again for each material, so the plybook prints the material next to each number.
+
+`plyroll nest` and `plyroll export` do the same. Repeat `--roll <id>` to pick a roll for each material; `-m` does not
+work on these projects. PlyRoll 1.0.0 cannot open them.
+
+### Import settings
+
 **Reload DXFs** re-reads every file. 0° references are kept, and parts whose outline changed are flagged for a check.
 **Import settings…** sets the units (from each file's `$INSUNITS`, or forced to mm / cm / m / inch for every file) and
 the join and gap tolerances, the same as `--units`, `--join-tol` and `--gap-tol` in the CLI. It lists each DXF with the
@@ -219,7 +238,7 @@ cost_per_m2 = 45.0     # optional
 ```
 
 By default the file `materials.toml` next to the job CSV is used; `--materials` overrides it.
-For a CSV job `-m` is required. For a `.plyroll` project it is optional once a material is picked in the app (`-m` then overrides it).
+For a CSV job `-m` is required. For a `.plyroll` project it is optional once a material is picked in the app (`-m` then overrides it, unless the project has several).
 
 The desktop app keeps its library in the same format, at
 `~/Library/Application Support/org.plyroll.desktop/materials.toml` on macOS. Pass it to the CLI with `--materials`.
@@ -284,7 +303,7 @@ drawing mirrored on import is shown as CAD shows it. A split ply comes as its pi
 one file puts them all in rows in `ply-drawings.dxf`.
 
 **plybook.pdf** is for laying up. Each kit gets a sheet per set, with a tick box, the cut number, the position on the
-roll and the note of every ply, and then a drawing of each ply in layup order. The drawings show 0° left to right and
+roll, the material (when there are several) and the note of every ply, and then a drawing of each ply in layup order. The drawings show 0° left to right and
 the ply from the face that is up on the cutter. They do not show where the ply goes on the tool. Every cut ply is in
 the plybook exactly once, or it is not written.
 
@@ -309,8 +328,7 @@ are ignored.
   that needs fixed obstacles in the solver, which sparrow does not support yet. It works on Mixed layouts only, and
   only in the app (the CLI always nests everything). There is no warm start either.
 - Templates are of the whole layout; single plies only come as DXF ply drawings, not as printable pages.
-- A project has one material, so a layup of several materials needs a project for each. The other layers can be
-  written into the layup order as instructions.
+- A job CSV has one material. For several, convert it to a project.
 - PDFs use the standard fonts: letters outside Western European print as `?`. In the plybook, symbols such as ≥ and →
   are written as `>=` and `->`.
 - Split lines run across the whole ply: no stepped or staggered splices, and no splice marks on the pieces.

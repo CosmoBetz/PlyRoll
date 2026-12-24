@@ -9,6 +9,7 @@ pub mod import;
 pub mod job;
 pub mod kits;
 pub mod layup;
+pub mod materials;
 pub mod model;
 pub mod orient;
 pub mod pdf;

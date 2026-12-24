@@ -37,21 +37,21 @@ fn plies() -> Vec<PlyShape> {
             ref_deg: 0.0,
             ref_origin: RefOrigin::DrawingX,
             cosmetic: false,
-            variants: vec![Variant { angle_deg: 0.0, qty: 3, kit: None, split: None }, Variant { angle_deg: 45.0, qty: 2, kit: None, split: None }, Variant { angle_deg: -45.0, qty: 2, kit: None, split: None }],
+            variants: vec![Variant { angle_deg: 0.0, qty: 3, kit: None, split: None, material: None }, Variant { angle_deg: 45.0, qty: 2, kit: None, split: None, material: None }, Variant { angle_deg: -45.0, qty: 2, kit: None, split: None, material: None }],
         },
         PlyShape {
             shape: shape("plate", rounded_rect(140.0, 140.0, 10.0, 0.0, 0.0), vec![circle(70.0, 70.0, 25.0, false)]),
             ref_deg: 10.0,
             ref_origin: RefOrigin::Manual,
             cosmetic: false,
-            variants: vec![Variant { angle_deg: 0.0, qty: 2, kit: None, split: None }, Variant { angle_deg: 90.0, qty: 2, kit: None, split: None }],
+            variants: vec![Variant { angle_deg: 0.0, qty: 2, kit: None, split: None, material: None }, Variant { angle_deg: 90.0, qty: 2, kit: None, split: None, material: None }],
         },
         PlyShape {
             shape: shape("tri", tri, vec![]),
             ref_deg: 0.0,
             ref_origin: RefOrigin::DrawingX,
             cosmetic: false,
-            variants: vec![Variant { angle_deg: 30.0, qty: 3, kit: None, split: None }],
+            variants: vec![Variant { angle_deg: 30.0, qty: 3, kit: None, split: None, material: None }],
         },
     ]
 }
@@ -325,9 +325,9 @@ fn split_plies_nest_and_verify() {
         ref_origin: RefOrigin::DrawingX,
         cosmetic: false,
         variants: vec![
-            Variant { angle_deg: 0.0, qty: 1, kit: None, split: None },
-            Variant { angle_deg: 45.0, qty: 1, kit: None, split: None },
-            Variant { angle_deg: 90.0, qty: 1, kit: None, split: Some(Split::Auto { overlap: 10.0, pieces: None }) },
+            Variant { angle_deg: 0.0, qty: 1, kit: None, split: None, material: None },
+            Variant { angle_deg: 45.0, qty: 1, kit: None, split: None, material: None },
+            Variant { angle_deg: 90.0, qty: 1, kit: None, split: Some(Split::Auto { overlap: 10.0, pieces: None }), material: None },
         ],
     };
     assert_eq!(split::too_wide(std::slice::from_ref(&big), &m).len(), 3);
@@ -359,7 +359,7 @@ fn ply_that_only_just_fits_still_nests() {
         ref_deg: 0.0,
         ref_origin: RefOrigin::DrawingX,
         cosmetic: false,
-        variants: vec![Variant { angle_deg: 45.0, qty: 2, kit: None, split: None }, Variant { angle_deg: -45.0, qty: 2, kit: None, split: None }],
+        variants: vec![Variant { angle_deg: 45.0, qty: 2, kit: None, split: None, material: None }, Variant { angle_deg: -45.0, qty: 2, kit: None, split: None, material: None }],
     };
     assert_eq!(split::auto_split_plies(std::slice::from_mut(&mut rib), &m), 2);
     let (plies, _) = split::expand(&[rib], &[1], &m).unwrap();
@@ -399,21 +399,21 @@ fn plies_go_inside_holes() {
             ref_deg: 0.0,
             ref_origin: RefOrigin::DrawingX,
             cosmetic: false,
-            variants: vec![Variant { angle_deg: 0.0, qty: 2, kit: None, split: None }, Variant { angle_deg: 45.0, qty: 1, kit: None, split: None }],
+            variants: vec![Variant { angle_deg: 0.0, qty: 2, kit: None, split: None, material: None }, Variant { angle_deg: 45.0, qty: 1, kit: None, split: None, material: None }],
         },
         PlyShape {
             shape: shape("tab", rounded_rect(120.0, 60.0, 8.0, 0.0, 0.0), vec![]),
             ref_deg: 0.0,
             ref_origin: RefOrigin::DrawingX,
             cosmetic: false,
-            variants: vec![Variant { angle_deg: 0.0, qty: 6, kit: None, split: None }, Variant { angle_deg: 90.0, qty: 4, kit: None, split: None }],
+            variants: vec![Variant { angle_deg: 0.0, qty: 6, kit: None, split: None, material: None }, Variant { angle_deg: 90.0, qty: 4, kit: None, split: None, material: None }],
         },
         PlyShape {
             shape: shape("disc", circle(0.0, 0.0, 30.0, true), vec![]),
             ref_deg: 0.0,
             ref_origin: RefOrigin::DrawingX,
             cosmetic: false,
-            variants: vec![Variant { angle_deg: 0.0, qty: 8, kit: None, split: None }],
+            variants: vec![Variant { angle_deg: 0.0, qty: 8, kit: None, split: None, material: None }],
         },
     ];
     let groups = build_groups(&plies, &m).unwrap();
@@ -449,14 +449,14 @@ fn a_cosmetic_ply_inside_a_twill_ply_keeps_its_weave() {
             ref_deg: 0.0,
             ref_origin: RefOrigin::DrawingX,
             cosmetic: false,
-            variants: vec![Variant { angle_deg: 0.0, qty: 2, kit: None, split: None }],
+            variants: vec![Variant { angle_deg: 0.0, qty: 2, kit: None, split: None, material: None }],
         },
         PlyShape {
             shape: shape("patch", rounded_rect(150.0, 90.0, 10.0, 0.0, 0.0), vec![]),
             ref_deg: 0.0,
             ref_origin: RefOrigin::DrawingX,
             cosmetic: true,
-            variants: vec![Variant { angle_deg: 0.0, qty: 2, kit: None, split: None }],
+            variants: vec![Variant { angle_deg: 0.0, qty: 2, kit: None, split: None, material: None }],
         },
     ];
     let groups = build_groups(&plies, &m).unwrap();
@@ -480,7 +480,7 @@ fn ply(name: &str, outer: Path, holes: Vec<Path>, qty: u32) -> PlyShape {
         ref_deg: 0.0,
         ref_origin: RefOrigin::DrawingX,
         cosmetic: false,
-        variants: vec![Variant { angle_deg: 0.0, qty, kit: None, split: None }],
+        variants: vec![Variant { angle_deg: 0.0, qty, kit: None, split: None, material: None }],
     }
 }
 

@@ -7,6 +7,7 @@
     rolls,
     library,
     material,
+    materials,
     current,
     onsave,
     ondelete,
@@ -15,8 +16,10 @@
   }: {
     rolls: RollsView;
     library: LibraryView;
-    /** The job's material name, to preselect and to check "Use for job". */
+    /** Name of the material in view, to preselect its rolls. */
     material: string | null;
+    /** The project's materials, to check "Use for job". */
+    materials: string[];
     /** The job's roll id. */
     current: string | null;
     onsave: (original: string | null, r: Roll) => Promise<boolean>;
@@ -127,9 +130,9 @@
           <button
             type="button"
             class="primary"
-            disabled={changed || !original || !saved || saved.material !== material}
+            disabled={changed || !original || !saved || !materials.includes(saved.material)}
             onclick={() => saved && onuse(saved.id)}
-            title={changed ? "Save first" : saved && saved.material !== material ? `The job is on ${material ?? "no material"}` : "Cut this job from this roll"}>Use for job</button
+            title={changed ? "Save first" : saved && !materials.includes(saved.material) ? `The job is on ${materials.join(" and ") || "no material"}` : `Cut the ${saved?.material ?? ""} plies of this job from this roll`}>Use for job</button
           >
         </div>
 

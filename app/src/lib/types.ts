@@ -10,6 +10,8 @@ export interface Variant {
   kit: string | null;
   /** How this angle is cut into pieces when it is wider than the roll; absent = not split. */
   split?: Split | null;
+  /** Name of the material it is cut from; absent = the project's first material. */
+  material?: string | null;
 }
 
 /** An infinite cut line through `p` in direction `dir_deg`, drawing coordinates. */
@@ -94,16 +96,12 @@ export interface AppView {
   dirty: boolean;
   can_undo: boolean;
   can_redo: boolean;
-  /** Hand edits of the result, apart from the project's undo. */
-  can_undo_edit: boolean;
-  can_redo_edit: boolean;
   plies: Ply[];
   ready: Readiness;
   job: JobSettings;
   import: ImportSettings;
-  /** Plies ready and a material chosen. */
-  nest_ready: Readiness;
-  result: ResultView | null;
+  /** The project's materials with their nests, the first material first (one entry without a material when none is chosen). */
+  nests: MaterialNest[];
   /** Id of the running nest. */
   running: number | null;
   /** Angles wider than the roll with no split yet. */
@@ -112,8 +110,25 @@ export interface AppView {
   layups: LayupState[];
 }
 
+/** One material of the project and its last nest. */
+export interface MaterialNest {
+  material: Material | null;
+  /** Id of the roll it is cut from. */
+  roll: string | null;
+  /** Pieces to cut, all sets (0 when it cannot be nested yet). */
+  plies: number;
+  /** Has angles to cut; others are left out of the export. */
+  used: boolean;
+  /** Its plies are ready and a material is chosen. */
+  ready: Readiness;
+  result: ResultView | null;
+  /** Hand edits of the result, apart from the project's undo. */
+  can_undo_edit: boolean;
+  can_redo_edit: boolean;
+}
+
 /** One line of a layup (plyroll-core layup.rs): a ply, or work between plies that is not cut from the roll. */
-export type LayupStep = { kind: "ply"; ply: number; angle_deg: number; note?: string } | { kind: "work"; text: string };
+export type LayupStep = { kind: "ply"; ply: number; angle_deg: number; material?: string | null; note?: string } | { kind: "work"; text: string };
 
 export interface LayupItem {
   step: LayupStep;
@@ -157,10 +172,12 @@ export type Paper = { kind: "a4" } | { kind: "a3" } | { kind: "letter" } | { kin
 
 export interface JobSettings {
   material: Material | null;
+  /** Materials after the first (plyroll-core materials.rs). */
+  more_materials?: { material: Material; roll?: string | null }[];
   time_s: number;
   sets: number;
   grouping: Grouping;
-  /** Id of the inventory roll the job is cut from (absent = none). */
+  /** Id of the inventory roll the first material is cut from (absent = none). */
   roll?: string | null;
   /** Also export templates.pdf on this paper (absent = no templates). */
   templates?: Paper | null;

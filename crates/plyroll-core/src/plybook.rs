@@ -5,11 +5,14 @@
 //! cutter, and turned so 0° runs left to right. So every drawing of a part
 //! reads the same way and +45° always rises to the right. The flat drawings
 //! hold no position on the tool, so none is shown.
+//!
+//! Cut numbers start again in the nest of every material. When a job has
+//! several, the material is printed with every cut number.
 
 use crate::export::{angle_color, inside_point};
 use crate::geom::{Affine, BBox, FlattenMode, Path, Pt};
 use crate::layup::{BookKit, BookPly, BookStep, Plybook};
-use crate::model::{Layout, MaterialKind, PlyShape};
+use crate::model::{Layout, Material, MaterialKind, PlyShape};
 use crate::pdf::{BODY_W, BOLD, BOTTOM, Doc, INK, KIT, MARGIN, MONO, MUTED, PAGE_H, PAGE_W, REG, RULE, est_width, fill_rect, fit, fmt_angle, hex, light, num, stroke_rect, text};
 use crate::report::{ReportMeta, RunInfo};
 use pdf_writer::Content;
@@ -20,17 +23,33 @@ pub const FILE: &str = "plybook.pdf";
 const WORK_BG: (f32, f32, f32) = (1.0, 0.95, 0.82);
 const WORK_INK: (f32, f32, f32) = (0.5, 0.3, 0.0);
 
-/// Builds the whole plybook.
-pub fn plybook_pdf(book: &Plybook, plies: &[PlyShape], layout: &Layout, run: &RunInfo, meta: &ReportMeta) -> Vec<u8> {
-    let positions = positions(plies, layout);
+/// One material's nest, as printed.
+#[derive(Clone, Copy)]
+pub struct PrintNest<'a> {
+    pub plies: &'a [PlyShape],
+    pub layout: &'a Layout,
+    pub run: &'a RunInfo,
+    pub meta: &'a ReportMeta,
+}
+
+/// Builds the whole plybook from the nests `Project::plybook` was given, in
+/// the same order.
+pub fn plybook_pdf(book: &Plybook, nests: &[PrintNest]) -> Vec<u8> {
+    let positions: Vec<HashMap<usize, f64>> = nests.iter().map(|n| positions(n.plies, n.layout)).collect();
+    let meta = nests[0].meta;
     let mut doc = Doc::default();
     for kit in &book.kits {
         for set in 0..book.sets as usize {
-            Sheet { book, kit, set, layout, meta, positions: &positions }.draw(&mut doc);
+            Sheet { book, kit, set, nests, meta, positions: &positions }.draw(&mut doc);
         }
-        cards(&mut doc, book, kit, plies, layout, meta);
+        cards(&mut doc, book, kit, nests, meta);
     }
-    let left = format!("PlyRoll plybook  ·  {}  ·  {}  ·  {}  ·  seed {}  ·  belongs to the report.pdf with the same date and seed", meta.job, layout.material.name, meta.date, run.seed);
+    let left = if let [n] = nests {
+        format!("PlyRoll plybook  ·  {}  ·  {}  ·  {}  ·  seed {}  ·  belongs to the report.pdf with the same date and seed", meta.job, n.layout.material.name, meta.date, n.run.seed)
+    } else {
+        let seeds: Vec<String> = nests.iter().map(|n| format!("{} seed {}", n.layout.material.name, n.run.seed)).collect();
+        format!("PlyRoll plybook  ·  {}  ·  {}  ·  {}", meta.job, meta.date, seeds.join("  ·  "))
+    };
     doc.each_page(|i, n, c, _, _| {
         text(c, REG, 7.0, MARGIN, MARGIN, MUTED, &fit(&left, BODY_W - 80.0, 7.0));
         let right = format!("page {} of {n}", i + 1);
@@ -119,19 +138,51 @@ const COL_PLY: f32 = MARGIN + 52.0;
 const COL_ANGLE: f32 = MARGIN + 245.0;
 const COL_CUT: f32 = MARGIN + 310.0;
 const COL_NOTE: f32 = MARGIN + 455.0;
+/// Columns when the job has several materials.
+const MULTI: Cols = Cols { angle: MARGIN + 190.0, material: Some(MARGIN + 250.0), cut: MARGIN + 385.0, note: MARGIN + 525.0 };
+const SINGLE: Cols = Cols { angle: COL_ANGLE, material: None, cut: COL_CUT, note: COL_NOTE };
 const LINE: f32 = 11.0;
 const SIGN_OFF: f32 = 24.0;
+
+#[derive(Clone, Copy)]
+struct Cols {
+    angle: f32,
+    material: Option<f32>,
+    cut: f32,
+    note: f32,
+}
+
+impl Cols {
+    /// The full name, on as many lines as it takes: a name cut short could be
+    /// that of another material.
+    fn material_lines(&self, name: &str) -> Vec<String> {
+        self.material.map_or_else(Vec::new, |x| wrap(name, self.cut - x - 8.0, 8.5, usize::MAX))
+    }
+
+    fn note_lines(&self, note: &str) -> Vec<String> {
+        wrap(note, PAGE_W - MARGIN - self.note, 8.5, usize::MAX)
+    }
+}
 
 struct Sheet<'a> {
     book: &'a Plybook,
     kit: &'a BookKit,
     set: usize,
-    layout: &'a Layout,
+    nests: &'a [PrintNest<'a>],
     meta: &'a ReportMeta,
-    positions: &'a HashMap<usize, f64>,
+    /// Per nest.
+    positions: &'a [HashMap<usize, f64>],
 }
 
 impl Sheet<'_> {
+    fn cols(&self) -> Cols {
+        if self.nests.len() > 1 { MULTI } else { SINGLE }
+    }
+
+    fn material(&self, p: &BookPly) -> &str {
+        &self.nests[p.nest].layout.material.name
+    }
+
     fn draw(&self, doc: &mut Doc) {
         // Every line of the notes is printed, on more pages if it takes them.
         let notes = wrap(&self.kit.notes, BODY_W - 12.0, 9.0, usize::MAX);
@@ -141,6 +192,7 @@ impl Sheet<'_> {
             y = next;
             done += n;
         }
+        let cols = self.cols();
         let count = self.kit.steps.len();
         for (i, step) in self.kit.steps.iter().enumerate() {
             let h = self.rows(step) as f32 * LINE + 6.0;
@@ -163,18 +215,23 @@ impl Sheet<'_> {
                 BookStep::Ply(p) => {
                     tick(c, MARGIN + 4.0, base);
                     text(c, BOLD, 10.0, COL_NO, base, INK, &p.no.to_string());
-                    text(c, REG, 9.0, COL_PLY, base, INK, &fit(&p.name, COL_ANGLE - COL_PLY - 8.0, 9.0));
-                    swatch(c, COL_ANGLE, base, p.angle_deg);
-                    text(c, BOLD, 9.0, COL_ANGLE + 13.0, base, INK, &fmt_angle(p.angle_deg));
+                    text(c, REG, 9.0, COL_PLY, base, INK, &fit(&p.name, cols.angle - COL_PLY - 8.0, 9.0));
+                    if let Some(x) = cols.material {
+                        for (i, l) in cols.material_lines(self.material(p)).iter().enumerate() {
+                            text(c, BOLD, 8.5, x, base - i as f32 * LINE, INK, l);
+                        }
+                    }
+                    swatch(c, cols.angle, base, p.angle_deg);
+                    text(c, BOLD, 9.0, cols.angle + 13.0, base, INK, &fmt_angle(p.angle_deg));
                     let n = p.pieces.len();
                     for (i, piece) in p.pieces.iter().enumerate() {
                         let no = piece.cuts[self.set];
-                        let at = self.positions.get(&no).copied().unwrap_or(0.0);
+                        let at = self.positions[p.nest].get(&no).copied().unwrap_or(0.0);
                         let part = if n > 1 { format!("  [{}/{n}]", i + 1) } else { String::new() };
-                        text(c, MONO, 8.5, COL_CUT, base - i as f32 * LINE, INK, &format!("{no:>3} @ {at:>5.2} m{part}"));
+                        text(c, MONO, 8.5, cols.cut, base - i as f32 * LINE, INK, &format!("{no:>3} @ {at:>5.2} m{part}"));
                     }
-                    for (i, l) in note_lines(&p.note).iter().enumerate() {
-                        text(c, REG, 8.5, COL_NOTE, base - i as f32 * LINE, INK, l);
+                    for (i, l) in cols.note_lines(&p.note).iter().enumerate() {
+                        text(c, REG, 8.5, cols.note, base - i as f32 * LINE, INK, l);
                     }
                 }
             }
@@ -198,7 +255,7 @@ impl Sheet<'_> {
     fn rows(&self, step: &BookStep) -> usize {
         match step {
             BookStep::Work(t) => wrap(t, PAGE_W - MARGIN - COL_PLY - 6.0, 9.0, usize::MAX).len(),
-            BookStep::Ply(p) => p.pieces.len().max(note_lines(&p.note).len()),
+            BookStep::Ply(p) => p.pieces.len().max(self.cols().note_lines(&p.note).len()).max(self.cols().material_lines(self.material(p)).len()),
         }
         .max(1)
     }
@@ -214,18 +271,38 @@ impl Sheet<'_> {
         text(c, BOLD, 14.0, MARGIN, y, INK, &fit(&title, BODY_W, 14.0));
         y -= 15.0;
         if !cont {
-            let m = &self.layout.material;
-            let mut line = format!("{}  ·  {}", plural(self.kit.plies(), "ply", "plies"), m.name);
-            if let Some(r) = &self.meta.roll {
-                line.push_str(&format!("  ·  roll {}", r.id));
-                if !r.batch.is_empty() {
-                    line.push_str(&format!("  ·  batch {}", r.batch));
+            // The kit's materials, each with its roll.
+            let used: Vec<(String, usize)> = self
+                .nests
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    let mut s = n.layout.material.name.clone();
+                    if let Some(r) = &n.meta.roll {
+                        s.push_str(&format!("  ·  roll {}", r.id));
+                        if !r.batch.is_empty() {
+                            s.push_str(&format!("  ·  batch {}", r.batch));
+                        }
+                    }
+                    (s, self.kit.steps.iter().filter(|s| matches!(s, BookStep::Ply(p) if p.nest == i)).count())
+                })
+                .filter(|(_, n)| *n > 0)
+                .collect();
+            let plies = plural(self.kit.plies(), "ply", "plies");
+            if self.nests.len() == 1 {
+                let on = used.first().map_or("", |u| u.0.as_str());
+                text(c, REG, 9.5, MARGIN, y, INK, &fit(&format!("{plies}  ·  {on}  ·  {}", self.meta.date), BODY_W, 9.5));
+                y -= 12.0;
+                text(c, REG, 8.5, MARGIN, y, MUTED, "Ply 1 goes on the tool first. Match the cut number before laying each ply, and tick it once it is down. @ is the distance from the roll start.");
+            } else {
+                text(c, REG, 9.5, MARGIN, y, INK, &fit(&format!("{plies}  ·  {}", self.meta.date), BODY_W, 9.5));
+                for (s, n) in &used {
+                    y -= 12.0;
+                    text(c, REG, 9.0, MARGIN + 8.0, y, INK, &fit(&format!("{}  ·  {s}", plural(*n, "ply", "plies")), BODY_W - 8.0, 9.0));
                 }
+                y -= 12.0;
+                text(c, REG, 8.5, MARGIN, y, MUTED, "Ply 1 goes on the tool first. Match the material and the cut number: every material has its own numbers. Tick each ply once it is down.");
             }
-            line.push_str(&format!("  ·  {}", self.meta.date));
-            text(c, REG, 9.5, MARGIN, y, INK, &fit(&line, BODY_W, 9.5));
-            y -= 12.0;
-            text(c, REG, 8.5, MARGIN, y, MUTED, "Ply 1 goes on the tool first. Match the cut number before laying each ply, and tick it once it is down. @ is the distance from the roll start.");
             y -= 8.0;
         }
         let mut n = 0;
@@ -246,8 +323,12 @@ impl Sheet<'_> {
             }
         }
         y -= 12.0;
-        for (x, h) in [(COL_NO, "No."), (COL_PLY, "Ply"), (COL_ANGLE, "Angle"), (COL_CUT, "Cut no. @ position"), (COL_NOTE, "Note")] {
+        let cols = self.cols();
+        for (x, h) in [(COL_NO, "No."), (COL_PLY, "Ply"), (cols.angle, "Angle"), (cols.cut, "Cut no. @ position"), (cols.note, "Note")] {
             text(c, BOLD, 8.0, x, y, MUTED, h);
+        }
+        if let Some(x) = cols.material {
+            text(c, BOLD, 8.0, x, y, MUTED, "Material");
         }
         c.set_stroke_rgb(0.5, 0.5, 0.5);
         c.set_line_width(0.5);
@@ -256,10 +337,6 @@ impl Sheet<'_> {
         c.stroke();
         (y - 16.0, n)
     }
-}
-
-fn note_lines(note: &str) -> Vec<String> {
-    wrap(note, PAGE_W - MARGIN - COL_NOTE, 8.5, usize::MAX)
 }
 
 fn tick(c: &mut Content, x: f32, base: f32) {
@@ -286,7 +363,16 @@ const ROWS: usize = 2;
 const GAP: f32 = 12.0;
 const HEAD: f32 = 44.0;
 
-fn cards(doc: &mut Doc, book: &Plybook, kit: &BookKit, plies: &[PlyShape], layout: &Layout, meta: &ReportMeta) {
+/// What the thin lines on the drawings of a material show.
+fn direction(m: &Material) -> &'static str {
+    match m.kind {
+        MaterialKind::Ud => "fibre",
+        MaterialKind::Twill if m.warp_weft_interchangeable => "warp or weft",
+        MaterialKind::Twill => "warp",
+    }
+}
+
+fn cards(doc: &mut Doc, book: &Plybook, kit: &BookKit, nests: &[PrintNest], meta: &ReportMeta) {
     // Work steps go on the card of the ply that follows; those after the last ply on its card.
     let mut list: Vec<(&BookPly, Vec<&str>, Vec<&str>)> = Vec::new();
     let mut before = Vec::new();
@@ -310,22 +396,28 @@ fn cards(doc: &mut Doc, book: &Plybook, kit: &BookKit, plies: &[PlyShape], layou
             let title = format!("Plies in layup order: {}  ·  {}", meta.job, kit_title(kit));
             text(c, BOLD, 14.0, MARGIN, y, INK, &fit(&title, BODY_W, 14.0));
             y -= 13.0;
-            let m = &layout.material;
-            let dir = match m.kind {
-                MaterialKind::Ud => "fibre",
-                MaterialKind::Twill if m.warp_weft_interchangeable => "warp or weft",
-                MaterialKind::Twill => "warp",
+            // For the materials on this page, in layup order.
+            let mut dirs: Vec<&str> = Vec::new();
+            for (p, ..) in &list[i..(i + COLS * ROWS).min(list.len())] {
+                let d = direction(&nests[p.nest].layout.material);
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+            let dir = match &dirs[..] {
+                [d] => d.to_string(),
+                _ => "fibre on UD and the warp on twill (or its weft, where they may be swapped)".to_string(),
             };
             text(c, REG, 8.0, MARGIN, y, MUTED, &format!("0° runs left to right on every drawing; the thin lines show the {dir}. Each ply is seen from the face that is up on the cutter."));
             text(c, REG, 8.0, MARGIN, y - 10.0, MUTED, "Drawings are not to one scale and do not show the position on the tool. Text ending in … is in full on the layup sheet.");
         }
         let x = MARGIN + (slot % COLS) as f32 * (w + GAP);
         let y = top - h - (slot / COLS) as f32 * (h + GAP);
-        card(doc.page(), [x, y, w, h], p, before, after, book.sets, plies);
+        card(doc.page(), [x, y, w, h], p, before, after, book.sets, nests);
     }
 }
 
-fn card(c: &mut Content, [x, y, w, h]: [f32; 4], p: &BookPly, before: &[&str], after: &[&str], sets: u32, plies: &[PlyShape]) {
+fn card(c: &mut Content, [x, y, w, h]: [f32; 4], p: &BookPly, before: &[&str], after: &[&str], sets: u32, nests: &[PrintNest]) {
     const PAD: f32 = 7.0;
     let inner = w - 2.0 * PAD;
     let mut top = y + h;
@@ -356,6 +448,15 @@ fn card(c: &mut Content, [x, y, w, h]: [f32; 4], p: &BookPly, before: &[&str], a
     };
     text(c, REG, 8.0, nx, top - 23.0, MUTED, &fit(&cuts, x + w - PAD - aw - 8.0 - nx, 8.0));
 
+    // The material on a line of its own when there are several.
+    let mut head = 32.0;
+    if nests.len() > 1 {
+        for l in wrap(&nests[p.nest].layout.material.name, x + w - PAD - nx, 8.0, usize::MAX) {
+            text(c, BOLD, 8.0, nx, top - head - 1.0, INK, &l);
+            head += 10.0;
+        }
+    }
+
     // Notes and work after the ply, at the bottom.
     let mut foot = y + PAD;
     if !after.is_empty() {
@@ -384,7 +485,7 @@ fn card(c: &mut Content, [x, y, w, h]: [f32; 4], p: &BookPly, before: &[&str], a
     c.stroke();
     c.set_dash_pattern(std::iter::empty::<f32>(), 0.0);
     text(c, BOLD, 7.5, ax - 5.0, foot, INK, "0°");
-    drawing(c, [x + PAD, foot + 12.0, inner, top - 32.0 - foot - 12.0], p, sets, plies);
+    drawing(c, [x + PAD, foot + 12.0, inner, top - head - foot - 12.0], p, sets, nests[p.nest].plies);
     stroke_rect(c, x, y, w, h, (0.6, 0.6, 0.6), 0.6);
 }
 
